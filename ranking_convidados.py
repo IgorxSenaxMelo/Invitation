@@ -266,14 +266,27 @@ def tabela_julgamentos(pessoas, historico):
 
 
 def para_excel(df, aba):
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="xlsxwriter") as w:
-        df.to_excel(w, index=False, sheet_name=aba)
-        ws = w.sheets[aba]
-        for i, col in enumerate(df.columns):
-            largura = max([len(str(col))] + [len(str(v)) for v in df[col]]) + 2
-            ws.set_column(i, i, min(largura, 50))
-    return buf.getvalue()
+    """Gera .xlsx com xlsxwriter ou openpyxl; se nenhum estiver instalado,
+    cai para CSV para o app não quebrar. Retorna (bytes, extensão, mime)."""
+    for engine in ("xlsxwriter", "openpyxl"):
+        try:
+            buf = io.BytesIO()
+            with pd.ExcelWriter(buf, engine=engine) as w:
+                df.to_excel(w, index=False, sheet_name=aba)
+                if engine == "xlsxwriter":
+                    ws = w.sheets[aba]
+                    for i, col in enumerate(df.columns):
+                        larg = max([len(str(col))] + [len(str(v)) for v in df[col]]) + 2
+                        ws.set_column(i, i, min(larg, 50))
+            return (
+                buf.getvalue(),
+                "xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        except ImportError:
+            continue
+    # utf-8-sig para o Excel abrir acentos corretamente
+    return df.to_csv(index=False).encode("utf-8-sig"), "csv", "text/csv"
 
 
 # ======================================================================
@@ -394,18 +407,22 @@ else:
     st.dataframe(df, hide_index=True, use_container_width=True)
 
     c1, c2 = st.columns(2)
+    dados_r, ext_r, mime_r = para_excel(df, "Ranking")
+    dados_j, ext_j, mime_j = para_excel(
+        tabela_julgamentos(pessoas, s.historico), "Julgamentos"
+    )
     c1.download_button(
-        "📥 Ranking (Excel)",
-        para_excel(df, "Ranking"),
-        file_name="Ranking_convidados.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        f"📥 Ranking ({ext_r})",
+        dados_r,
+        file_name=f"Ranking_convidados.{ext_r}",
+        mime=mime_r,
         use_container_width=True,
     )
     c2.download_button(
-        "📥 Julgamentos (Excel)",
-        para_excel(tabela_julgamentos(pessoas, s.historico), "Julgamentos"),
-        file_name="Julgamentos_convidados.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        f"📥 Julgamentos ({ext_j})",
+        dados_j,
+        file_name=f"Julgamentos_convidados.{ext_j}",
+        mime=mime_j,
         use_container_width=True,
     )
     st.button("↩️ Desfazer última resposta", on_click=desfazer,
