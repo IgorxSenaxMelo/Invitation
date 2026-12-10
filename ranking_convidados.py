@@ -1,26 +1,34 @@
 """
 ranking_convidados.py
 =====================
-Streamlit: ranking de convidados por comparação par a par.
+Streamlit: ranking de convidados com DOIS métodos.
 
-Algoritmo (portado de ranking_ZP_interativo_otimizado.m):
-  - Merge sort interativo (mínimo de perguntas);
-  - Reaproveitamento de julgamentos anteriores (A,B ou B,A);
-  - Inferência por transitividade (fechamento de Warshall);
-  - Tratamento de empates (classes de empate);
-  - Salvamento automático após cada resposta + retomada de sessão;
-  - Exportação do ranking e dos julgamentos para Excel.
+1) DIRETO (par a par) — portado de ranking_ZP_interativo_otimizado.m
+   Merge sort interativo, reaproveitamento de julgamentos, transitividade
+   (Warshall), empates, autosave/retomada, botão "Decisão difícil" (3 notas
+   com pesos globais) e recálculo das decisões difíceis.
 
-Como a interface do Streamlit reexecuta o script a cada clique, o merge sort
-é "reproduzido" a cada rerun a partir do histórico: ele roda normalmente e,
-na primeira comparação sem resposta (direta ou inferida), pára e devolve o
-par pendente. Assim o estado todo é só o histórico de respostas.
+2) SIPREM (notas + fuzzy) — estrutura do SIPREM / E-PROM
+   - cada avaliador dá notas 0–10 em 3 critérios para TODAS as pessoas;
+   - fuzzificação: nota -> número triangular (nota-δ, nota, nota+δ), com
+     imprecisão δ por avaliador/critério;
+   - agregação fuzzy dos avaliadores (média ponderada);
+   - pesos dos critérios: manual (fuzzificado por ±ρ) ou FAHP-Express
+     (comparações reduzidas contra o critério-chave + Buckley fuzzy);
+   - Fuzzy PROMETHEE com limiares de indiferença q e preferência p;
+     fluxo líquido fuzzy -> defuzzificação (centroide) -> ranking;
+   - Monte Carlo: probabilidade de entrar no corte e faixa de posição;
+   - classificação: Seguro / Zona cinza / Improvável.
+
+Nos dois métodos: +1 (ocupa 2 lugares), capacidade em lugares, corte pelo
+ranking, lista copiável, adicionar/remover pessoas e exportação Excel.
 
 Executar:
-    pip install streamlit pandas numpy xlsxwriter
+    pip install -r requirements.txt
     streamlit run ranking_convidados.py
 """
 
+import copy
 import io
 import json
 import math
@@ -32,6 +40,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+s = st.session_state
+
 ARQ_SESSAO = Path("sessao_convidados.json")
 INVERSO = {1: 2, 2: 1, 0: 0}
 _RE_MAIS1 = re.compile(r"\s*\+\s*1\s*$")
@@ -41,10 +51,25 @@ CRITERIOS = [
     ("essencial", "Essencial", "Quão essencial é ela estar na festa?"),
     ("futuro", "Futuro", "Quanto você a vê no seu futuro?"),
 ]
+IDS = [c for c, _, _ in CRITERIOS]
+NOMES = {c: nome for c, nome, _ in CRITERIOS}
+
+DEFAULTS = {
+    "pessoas": [], "ordem": [], "historico": [], "iniciado": False,
+    "pesos": {c: 1 for c in IDS},
+    "mais_um": [], "vagas": 0, "preencher": False,
+    "modo": "direto",
+    # SIPREM
+    "avaliadores": ["Eu"], "aval_peso": {"Eu": 1.0},
+    "notas": {}, "prec": {"Eu": [1.0, 1.0, 1.0]},
+    "q": 0.5, "p": 3.0, "rho": 0.2,
+    "peso_modo": "manual", "fahp_chave": "essencial", "fahp_comp": {},
+    "mc_on": True, "mc_n": 500,
+}
 
 
 # ======================================================================
-# NÚCLEO DO ALGORITMO
+# MÉTODO DIRETO: NÚCLEO (merge sort + transitividade + empates)
 # ======================================================================
 class Pendente(Exception):
     """Sinaliza que o merge sort precisa de um julgamento do usuário."""
@@ -171,21 +196,170 @@ def proximo_passo(n, ordem, historico):
         return "pergunta", p.par, rel
 
 
+
 # ======================================================================
-# PERSISTÊNCIA
+# MÉTODO SIPREM: NÚCLEO (fuzzificação, FAHP-Express, Fuzzy PROMETHEE, MC)
 # ======================================================================
-def estado_para_dict():
-    s = st.session_state
+def pref(d, q, p):
+    """Função de preferência linear com indiferença (q) e preferência (p).
+    Não decrescente: pode ser aplicada componente a componente a (l, m, u)."""
+    return np.clip((d - q) / (p - q), 0.0, 1.0)
+
+
+def fuzzificar(notas, delta):
+    """Nota crisp 0–10 -> triangular (nota-δ, nota, nota+δ), truncado."""
+    return np.clip(notas - delta, 0, 10), notas, np.clip(notas + delta, 0, 10)
+
+
+def saaty_fuzzy(m):
+    """Escala de Saaty fuzzy triangular."""
+    return (1.0, 1.0, 1.0) if m == 1 else (max(1.0, m - 1.0), float(m), min(9.0, m + 1.0))
+
+
+def fahp_express(chave, comps):
+    """FAHP-Express (comparações reduzidas) + Buckley.
+    chave: índice do critério mais importante; comps[j]: quantas vezes a
+    chave é mais importante que j (1–9). Só n-1 julgamentos; os demais pares
+    são derivados: a(i,j) = a(chave,j) / a(chave,i) (divisão fuzzy).
+    Retorna (Wl, Wm, Wu), cada um com n pesos."""
+    n = len(comps)
+    A = np.ones((n, n, 3))
+    for j in range(n):
+        if j == chave:
+            continue
+        l, m, u = saaty_fuzzy(comps[j])
+        A[chave, j] = (l, m, u)
+        A[j, chave] = (1 / u, 1 / m, 1 / l)
+    for i in range(n):
+        for j in range(n):
+            if i == j or chave in (i, j):
+                continue
+            li, mi, ui = A[chave, i]
+            lj, mj, uj = A[chave, j]
+            A[i, j] = (lj / ui, mj / mi, uj / li)
+    r = np.prod(A, axis=1) ** (1.0 / n)          # média geométrica (Buckley)
+    sl, sm, su = r.sum(axis=0)
+    return r[:, 0] / su, r[:, 1] / sm, r[:, 2] / sl
+
+
+def pesos_fuzzy():
+    if s.peso_modo == "fahp":
+        k = IDS.index(s.fahp_chave)
+        comps = [1 if i == k else int(s.fahp_comp.get(IDS[i], 1)) for i in range(len(IDS))]
+        return fahp_express(k, comps)
+    w = np.array([s.pesos[c] for c in IDS], float)
+    w = np.ones(len(IDS)) if w.sum() == 0 else w
+    w = w / w.sum()
+    return w * (1 - s.rho), w, w * (1 + s.rho)
+
+
+def promethee_fuzzy(Xl, Xm, Xu, Wl, Wm, Wu, q, p):
+    """Fuzzy PROMETHEE. Retorna fluxo líquido fuzzy (n, 3) = (l, m, u)."""
+    n = len(Xm)
+    Dl = Xl[:, None, :] - Xu[None, :, :]
+    Dm = Xm[:, None, :] - Xm[None, :, :]
+    Du = Xu[:, None, :] - Xl[None, :, :]
+    pil = (pref(Dl, q, p) * Wl).sum(-1)
+    pim = (pref(Dm, q, p) * Wm).sum(-1)
+    piu = (pref(Du, q, p) * Wu).sum(-1)
+    for a in (pil, pim, piu):
+        np.fill_diagonal(a, 0)
+    d = max(n - 1, 1)
+    # φ+(i) = Σ_j π(i,j)/d ; φ-(i) = Σ_j π(j,i)/d ; φ = φ+ ⊖ φ- (fuzzy)
+    phi_l = pil.sum(1) / d - piu.sum(0) / d
+    phi_m = pim.sum(1) / d - pim.sum(0) / d
+    phi_u = piu.sum(1) / d - pil.sum(0) / d
+    return np.stack([phi_l, phi_m, phi_u], axis=1)
+
+
+def ranks_de_scores(order, score, tol=1e-9):
+    ranks, prev, r = [], None, 0
+    for pos, i in enumerate(order, start=1):
+        if prev is None or abs(score[i] - prev) > tol:
+            r = pos
+        ranks.append(r)
+        prev = score[i]
+    return ranks
+
+
+def amostrar_tri(rng, l, m, u):
+    """Amostra de triangular (l, m, u) por inversão da CDF (aceita l == u)."""
+    larg = u - l
+    seguro = np.where(larg > 0, larg, 1.0)
+    fc = np.where(larg > 0, (m - l) / seguro, 0.5)
+    uu = rng.random(np.shape(l))
+    esq = l + np.sqrt(np.maximum(uu * larg * (m - l), 0))
+    dir_ = u - np.sqrt(np.maximum((1 - uu) * larg * (u - m), 0))
+    return np.where(uu < fc, esq, dir_)
+
+
+@st.cache_data(show_spinner=False)
+def monte_carlo(Xl, Xm, Xu, Wl, Wm, Wu, q, p, mais_um, capacidade, preencher, n_iter):
+    """Sorteia notas e pesos dentro dos números fuzzy, refaz o PROMETHEE e o
+    corte. Retorna P(convidar) e faixa de posição (5%–95%) por pessoa."""
+    rng = np.random.default_rng(2026)
+    n = len(Xm)
+    pos = np.zeros((n_iter, n))
+    conv = np.zeros(n)
+    for t in range(n_iter):
+        X = amostrar_tri(rng, Xl, Xm, Xu)
+        w = amostrar_tri(rng, Wl, Wm, Wu)
+        w = w / w.sum() if w.sum() > 0 else np.ones_like(w) / len(w)
+        pi = (pref(X[:, None, :] - X[None, :, :], q, p) * w).sum(-1)
+        np.fill_diagonal(pi, 0)
+        phi = (pi.sum(1) - pi.sum(0)) / max(n - 1, 1)
+        order = np.argsort(-phi, kind="stable")
+        pos[t, order] = np.arange(1, n + 1)
+        status, _ = calcular_corte(order, mais_um, capacidade, preencher)
+        for alt, st_ in zip(order, status):
+            if st_ == "conv":
+                conv[alt] += 1
     return {
-        "pessoas": s.pessoas,
-        "ordem": s.ordem,
-        "historico": s.historico,
-        "iniciado": s.iniciado,
-        "pesos": s.pesos,
-        "mais_um": s.mais_um,
-        "vagas": s.vagas,
-        "preencher": s.preencher,
+        "prob": conv / n_iter,
+        "p5": np.percentile(pos, 5, axis=0).round().astype(int),
+        "p95": np.percentile(pos, 95, axis=0).round().astype(int),
     }
+
+
+def confianca(prob):
+    if prob >= 0.8:
+        return "🟢 Seguro"
+    if prob <= 0.2:
+        return "🔴 Improvável"
+    return "🟡 Zona cinza"
+
+
+def calcular_siprem():
+    """Pipeline completo. Retorna dict com ranking, ranks, fuzzy etc."""
+    ls, ms, us, ws = [], [], [], []
+    for a in s.avaliadores:
+        M = np.array([[float(v) for v in s.notas[a][p]] for p in s.pessoas])
+        l, m, u = fuzzificar(M, np.array(s.prec[a], float))
+        ls.append(l); ms.append(m); us.append(u); ws.append(s.aval_peso[a])
+    w = np.array(ws, float)
+    w = np.ones(len(w)) / len(w) if w.sum() == 0 else w / w.sum()
+    Xl = sum(wi * x for wi, x in zip(w, ls))
+    Xm = sum(wi * x for wi, x in zip(w, ms))
+    Xu = sum(wi * x for wi, x in zip(w, us))
+    Wl, Wm, Wu = pesos_fuzzy()
+    phi = promethee_fuzzy(Xl, Xm, Xu, Wl, Wm, Wu, s.q, s.p)
+    score = phi.mean(axis=1)                      # centroide (l+m+u)/3
+    order = [int(i) for i in np.argsort(-score, kind="stable")]
+    return {
+        "X": (Xl, Xm, Xu), "W": (Wl, Wm, Wu), "phi": phi, "score": score,
+        "ranking": order, "ranks": ranks_de_scores(order, score),
+    }
+
+
+
+# ======================================================================
+# ESTADO E PERSISTÊNCIA
+# ======================================================================
+PERSIST = list(DEFAULTS.keys())
+
+
+def estado_para_dict():
+    return {k: s[k] for k in PERSIST}
 
 
 def salvar_sessao():
@@ -198,27 +372,59 @@ def salvar_sessao():
         pass  # ex.: disco somente leitura na nuvem; use o botão de download
 
 
+def _set(chave, valor):
+    """Atualiza o estado só se mudou (e salva a sessão se já iniciada)."""
+    if s[chave] != valor:
+        s[chave] = valor
+        if s.iniciado:
+            salvar_sessao()
+
+
+def sincronizar_estrutura():
+    """Garante notas/pesos/precisões para cada avaliador × pessoa."""
+    s.avaliadores = [a for a in s.avaliadores if a] or ["Eu"]
+    for a in s.avaliadores:
+        s.aval_peso.setdefault(a, 1.0)
+        s.prec.setdefault(a, [1.0, 1.0, 1.0])
+        d = s.notas.setdefault(a, {})
+        for p in s.pessoas:
+            v = d.get(p) or [None] * len(IDS)
+            d[p] = [None if x is None else float(x) for x in v][: len(IDS)]
+        for p in [p for p in d if p not in s.pessoas]:
+            del d[p]
+    for k in ("notas", "aval_peso", "prec"):
+        for a in [a for a in s[k] if a not in s.avaliadores]:
+            del s[k][a]
+
+
 def carregar_dict(d):
-    s = st.session_state
-    s.pessoas = list(d["pessoas"])
-    s.ordem = list(d["ordem"])
-    s.historico = [tuple(h) for h in d["historico"]]
-    s.iniciado = bool(d["iniciado"])
-    pesos = d.get("pesos") or {}
-    s.pesos = {c: int(pesos.get(c, 1)) for c, _, _ in CRITERIOS}
-    s.pesos_ver = s.get("pesos_ver", 0) + 1  # recria os sliders da sidebar
-    mu = list(d.get("mais_um") or [])
-    mu = (mu + [False] * len(s.pessoas))[: len(s.pessoas)]
-    s.mais_um = [bool(x) for x in mu]
-    s.vagas = int(d.get("vagas") or 0)  # 0 = ainda não escolhido
-    s.preencher = bool(d.get("preencher", False))
-    s.pes_ver = s.get("pes_ver", 0) + 1  # recria widgets da lista de pessoas
+    for k, v in DEFAULTS.items():
+        s[k] = copy.deepcopy(v if d.get(k) is None else d[k])
+    s.historico = [tuple(h) for h in s.historico]
+    s.pesos = {c: int(s.pesos.get(c, 1)) for c in IDS}
+    n = len(s.pessoas)
+    s.mais_um = ([bool(x) for x in s.mais_um] + [False] * n)[:n]
+    s.vagas, s.preencher = int(s.vagas or 0), bool(s.preencher)
+    s.q, s.p, s.rho = float(s.q), float(s.p), float(s.rho)
+    s.mc_n, s.mc_on = int(s.mc_n), bool(s.mc_on)
+    if s.modo not in ("direto", "siprem"):
+        s.modo = "direto"
+    if s.peso_modo not in ("manual", "fahp"):
+        s.peso_modo = "manual"
+    if s.fahp_chave not in IDS:
+        s.fahp_chave = IDS[1]
+    s.aval_peso = {a: float(s.aval_peso.get(a, 1.0)) for a in s.avaliadores}
+    s.prec = {a: [float(x) for x in (s.prec.get(a) or [1, 1, 1])][:3] for a in s.avaliadores}
+    sincronizar_estrutura()
+    s.pesos_ver = s.get("pesos_ver", 0) + 1  # recria widgets de configuração
+    s.pes_ver = s.get("pes_ver", 0) + 1      # recria widgets de pessoas/notas
 
 
 def limpar_estado():
-    s = st.session_state
-    s.pessoas, s.ordem, s.historico, s.iniciado = [], [], [], False
-    s.mais_um, s.vagas, s.preencher = [], 0, False
+    for k in ("pessoas", "ordem", "historico", "iniciado", "mais_um",
+              "vagas", "preencher", "notas"):
+        s[k] = copy.deepcopy(DEFAULTS[k])
+    sincronizar_estrutura()
     s.pes_ver = s.get("pes_ver", 0) + 1
     if ARQ_SESSAO.exists():
         ARQ_SESSAO.unlink()
@@ -257,7 +463,6 @@ def parse_nome(txt):
 
 
 def iniciar():
-    s = st.session_state
     achados = {}  # nome em minúsculas -> [nome, mais_um]; remove duplicatas
     for linha in s.campo_nomes.splitlines():
         nome, mais = parse_nome(linha)
@@ -275,31 +480,30 @@ def iniciar():
     s.pessoas = [v[0] for v in achados.values()]
     s.mais_um = [v[1] for v in achados.values()]
     s.vagas = 0
+    s.notas = {}
     ordem = list(range(len(s.pessoas)))
     random.Random(2026).shuffle(ordem)  # aleatória, mas reproduzível
     s.ordem = ordem
     s.historico = []
     s.iniciado = True
+    sincronizar_estrutura()
     s.pes_ver += 1
     salvar_sessao()
 
 
 def _limpar_sliders_dificeis():
-    s = st.session_state
     for k in [k for k in s.keys() if str(k).startswith("d_")]:
         del s[k]
     s.modo_dificil = False
 
 
 def set_mais_um():
-    s = st.session_state
     sel = s.get(f"ms_mais_um_{s.pes_ver}", [])
     s.mais_um = [p in sel for p in s.pessoas]
     salvar_sessao()
 
 
 def adicionar_pessoa():
-    s = st.session_state
     nome, mais = parse_nome(s.get(f"novo_nome_{s.pes_ver}", ""))
     if not nome:
         return
@@ -309,13 +513,13 @@ def adicionar_pessoa():
     s.pessoas.append(nome)
     s.mais_um.append(mais)
     s.ordem.append(len(s.pessoas) - 1)
+    sincronizar_estrutura()
     s.pes_ver += 1
     _limpar_sliders_dificeis()
     salvar_sessao()
 
 
 def remover_pessoa():
-    s = st.session_state
     nome = s.get(f"sel_remover_{s.pes_ver}")
     if nome not in s.pessoas or len(s.pessoas) <= 2:
         return
@@ -329,43 +533,45 @@ def remover_pessoa():
     s.ordem = [novo(i) for i in s.ordem if i != idx]
     del s.pessoas[idx]
     del s.mais_um[idx]
+    sincronizar_estrutura()
     s.pes_ver += 1
     _limpar_sliders_dificeis()
     salvar_sessao()
 
 
-def ui_pessoas():
-    s = st.session_state
-    msg = s.pop("msg_pessoas", None)
-    with st.expander("👥 Pessoas e +1", expanded=bool(msg)):
-        if msg:
-            st.warning(msg)
-        v = s.pes_ver
-        st.multiselect(
-            "Quem leva acompanhante (+1)? Ocupa 2 lugares.",
-            options=s.pessoas,
-            default=[p for p, m in zip(s.pessoas, s.mais_um) if m],
-            key=f"ms_mais_um_{v}",
-            on_change=set_mais_um,
-        )
-        st.text_input(
-            "Adicionar pessoa (termine com +1 se levar acompanhante)",
-            key=f"novo_nome_{v}",
-            placeholder="Ex.: Beltrano +1",
-        )
-        st.button("➕ Adicionar pessoa", on_click=adicionar_pessoa, key=f"add_{v}")
-        st.selectbox("Remover pessoa", s.pessoas, key=f"sel_remover_{v}")
-        st.button(
-            "🗑️ Remover pessoa",
-            on_click=remover_pessoa,
-            disabled=len(s.pessoas) <= 2,
-            key=f"rem_{v}",
-        )
-        st.caption(
-            "Adicionar ou remover pode gerar novas perguntas; os julgamentos "
-            "anteriores são reaproveitados. Remover apaga os julgamentos que "
-            "envolviam a pessoa."
-        )
+def adicionar_aval():
+    nome = s.get(f"novo_aval_{s.pes_ver}", "").strip()
+    if not nome:
+        return
+    if nome.lower() in [a.lower() for a in s.avaliadores]:
+        s.msg_pessoas = f"Avaliador “{nome}” já existe."
+        return
+    s.avaliadores.append(nome)
+    sincronizar_estrutura()
+    s.pes_ver += 1
+    salvar_sessao()
+
+
+def remover_aval():
+    nome = s.get(f"sel_aval_{s.pes_ver}")
+    if nome not in s.avaliadores or len(s.avaliadores) <= 1:
+        return
+    s.avaliadores.remove(nome)
+    sincronizar_estrutura()
+    s.pes_ver += 1
+    salvar_sessao()
+
+
+def faltantes():
+    return sum(v is None for a in s.avaliadores for p in s.pessoas for v in s.notas[a][p])
+
+
+def preencher_vazios():
+    for a in s.avaliadores:
+        for p in s.pessoas:
+            s.notas[a][p] = [5.0 if v is None else v for v in s.notas[a][p]]
+    s.pes_ver += 1
+    salvar_sessao()
 
 
 def calcular_corte(ranking, mais_um, capacidade, preencher):
@@ -390,15 +596,6 @@ def calcular_corte(ranking, mais_um, capacidade, preencher):
 # ======================================================================
 # EXPORTAÇÃO
 # ======================================================================
-def tabela_ranking(pessoas, ranking, rel):
-    return pd.DataFrame(
-        {
-            "Rank": calcular_ranks(ranking, rel),
-            "Pessoa": [pessoas[i] for i in ranking],
-        }
-    )
-
-
 def tabela_julgamentos(pessoas, historico):
     linhas = []
     for k, h in enumerate(historico, start=1):
@@ -442,6 +639,16 @@ def para_excel(df, aba):
             continue
     # utf-8-sig para o Excel abrir acentos corretamente
     return df.to_csv(index=False).encode("utf-8-sig"), "csv", "text/csv"
+
+
+def tabela_notas():
+    linhas = []
+    for a in s.avaliadores:
+        for p in s.pessoas:
+            v = s.notas[a][p]
+            linhas.append({"Avaliador": a, "Pessoa": p,
+                           **{NOMES[c]: v[k] for k, c in enumerate(IDS)}})
+    return pd.DataFrame(linhas)
 
 
 # ======================================================================
@@ -561,139 +768,44 @@ def painel_dificil(a, b, pessoas):
 # ======================================================================
 # INTERFACE
 # ======================================================================
-st.set_page_config(page_title="Ranking de Convidados", page_icon="🎉", layout="centered")
-
-if "iniciado" not in st.session_state:
-    limpar_estado_vazio = {"pessoas": [], "ordem": [], "historico": [], "iniciado": False}
-    carregar_dict(limpar_estado_vazio)
-    st.session_state.decidiu_retomar = not ARQ_SESSAO.exists()
-    st.session_state.erro = ""
-
-st.session_state.setdefault("modo_dificil", False)
-s = st.session_state
-
-st.title("🎉 Quem convidar para a festa?")
-
-# ---------- Sessão anterior encontrada ----------
-if not s.decidiu_retomar:
-    st.info("Foi encontrada uma sessão anterior salva.")
-    c1, c2 = st.columns(2)
-    if c1.button("▶️ Retomar sessão", width="stretch"):
-        try:
-            carregar_dict(json.loads(ARQ_SESSAO.read_text(encoding="utf-8")))
-        except Exception:
-            st.error("Arquivo de sessão inválido; iniciando do zero.")
-            limpar_estado()
-        s.decidiu_retomar = True
-        st.rerun()
-    if c2.button("🗑️ Descartar e começar de novo", width="stretch"):
-        limpar_estado()
-        s.decidiu_retomar = True
-        st.rerun()
-    st.stop()
-
-# ---------- Sidebar ----------
-with st.sidebar:
-    st.header("Sessão")
-    if s.iniciado:
-        st.download_button(
-            "💾 Baixar sessão (JSON)",
-            json.dumps(estado_para_dict(), ensure_ascii=False, indent=1),
-            file_name="sessao_convidados.json",
-            mime="application/json",
-            width="stretch",
+def ui_pessoas():
+    msg = s.pop("msg_pessoas", None)
+    with st.expander("👥 Pessoas e +1", expanded=bool(msg)):
+        if msg:
+            st.warning(msg)
+        v = s.pes_ver
+        st.multiselect(
+            "Quem leva acompanhante (+1)? Ocupa 2 lugares.",
+            options=s.pessoas,
+            default=[p for p, m in zip(s.pessoas, s.mais_um) if m],
+            key=f"ms_mais_um_{v}",
+            on_change=set_mais_um,
         )
-    st.header("⚖️ Pesos da decisão difícil")
-    st.caption("0 = ignora a pergunta. Valem para todas as comparações difíceis.")
-    novos = {
-        c: st.slider(
-            nome, 0, 5, value=s.pesos[c], key=f"peso_{c}_{s.pesos_ver}"
+        st.text_input(
+            "Adicionar pessoa (termine com +1 se levar acompanhante)",
+            key=f"novo_nome_{v}",
+            placeholder="Ex.: Beltrano +1",
         )
-        for c, nome, _ in CRITERIOS
-    }
-    if sum(novos.values()) == 0:
-        st.warning("Todos os pesos são 0: serão tratados como iguais.")
-    if novos != s.pesos:
-        s.pesos = novos
-        if s.iniciado:
-            salvar_sessao()
+        st.button("➕ Adicionar pessoa", on_click=adicionar_pessoa, key=f"add_{v}")
+        st.selectbox("Remover pessoa", s.pessoas, key=f"sel_remover_{v}")
+        st.button(
+            "🗑️ Remover pessoa", on_click=remover_pessoa,
+            disabled=len(s.pessoas) <= 2, key=f"rem_{v}",
+        )
+        st.caption(
+            "No método direto, adicionar/remover pode gerar novas perguntas "
+            "(os julgamentos anteriores são reaproveitados; remover apaga os "
+            "que envolviam a pessoa). No SIPREM, a pessoa nova entra com notas vazias."
+        )
 
-    if s.iniciado:
-        ui_recalcular("rc_side")
 
-    up = st.file_uploader("Carregar sessão (JSON)", type="json")
-    if up is not None and st.button("Carregar arquivo", width="stretch"):
-        try:
-            carregar_dict(json.load(up))
-            salvar_sessao()
-            st.rerun()
-        except Exception:
-            st.error("Arquivo inválido.")
-    if st.button("🔄 Reiniciar tudo", width="stretch"):
-        limpar_estado()
-        st.rerun()
-
-msg = s.pop("msg_recalc", None)
-if msg:
-    st.info(msg)
-
-# ---------- Etapa 1: cadastro ----------
-if not s.iniciado:
-    st.subheader("1) Cadastre as pessoas")
-    st.text_area(
-        "Um nome por linha",
-        key="campo_nomes",
-        height=250,
-        placeholder="Fulano\nCiclano +1\nBeltrano\n...",
-    )
-    st.caption(
-        "Dica: termine a linha com **+1** para quem leva acompanhante "
-        "(ocupa 2 lugares). Dá para marcar ou mudar isso depois."
-    )
-    if s.erro:
-        st.error(s.erro)
-    st.button("Começar comparações ▶️", on_click=iniciar, type="primary")
-    st.stop()
-
-# ---------- Etapa 2/3: comparações e resultado ----------
-pessoas = s.pessoas
-n = len(pessoas)
-status, dado, rel = proximo_passo(n, s.ordem, s.historico)
-maximo = max_comparacoes_merge(n)
-perguntas = len(s.historico)
-
-if status == "pergunta":
-    a, b = dado
-    st.subheader("2) Quem é mais importante que esteja na festa?")
-    st.progress(min(perguntas / maximo, 1.0) if maximo else 1.0)
-    st.caption(
-        f"Pergunta {perguntas + 1} • máximo teórico do merge sort: {maximo} "
-        f"(perguntas já respondidas: {perguntas}). Respostas anteriores e "
-        f"relações transitivas são reaproveitadas automaticamente."
-    )
-
-    if s.modo_dificil:
-        painel_dificil(a, b, pessoas)
-    else:
-        ca, cb = st.columns(2)
-        ca.button(f"👈 {pessoas[a]}", key="btn_a", on_click=responder, args=(a, b, 1),
-                  width="stretch", type="primary")
-        cb.button(f"{pessoas[b]} 👉", key="btn_b", on_click=responder, args=(a, b, 2),
-                  width="stretch", type="primary")
-        st.button("🤝 Empate (igualmente importantes)", key="btn_e",
-                  on_click=responder, args=(a, b, 0), width="stretch")
-        st.button("🧠 Decisão difícil (3 perguntas)", key="btn_dificil",
-                  on_click=abrir_dificil, width="stretch")
-        st.button("↩️ Desfazer última resposta", on_click=desfazer,
-                  disabled=not s.historico)
-else:
-    ranking = dado
-    st.subheader("✅ Ranking final")
-    st.caption(
-        f"Perguntas respondidas: {perguntas} (máximo teórico: {maximo})."
-    )
-
-    df = tabela_ranking(pessoas, ranking, rel)
+def render_resultado(ranking, ranks, extra, mc_fn, direto):
+    """Tela de resultado compartilhada pelos dois métodos."""
+    pessoas = s.pessoas
+    n = len(pessoas)
+    df = pd.DataFrame({"Rank": ranks, "Pessoa": [pessoas[i] for i in ranking]})
+    for k, v in extra.items():
+        df[k] = v
     total_lugares = n + sum(s.mais_um)
 
     padrao = s.vagas if s.vagas > 0 else max(1, total_lugares // 2)
@@ -723,6 +835,15 @@ else:
     df["Lugares"] = [2 if s.mais_um[i] else 1 for i in ranking]
     df["Convidar?"] = [rotulo[x] for x in status]
 
+    cfg = {}
+    if mc_fn is not None:
+        mc = mc_fn(capacidade, s.preencher)
+        df["P(convidar)"] = [int(round(mc["prob"][i] * 100)) for i in ranking]
+        df["Posição (5–95%)"] = [f"{mc['p5'][i]}–{mc['p95'][i]}" for i in ranking]
+        df["Confiança"] = [confianca(mc["prob"][i]) for i in ranking]
+        cfg["P(convidar)"] = st.column_config.ProgressColumn(
+            "P(convidar)", min_value=0, max_value=100, format="%d%%")
+
     convidados = [i for i, x in zip(ranking, status) if x == "conv"]
     acomp = sum(1 for i in convidados if s.mais_um[i])
     m1, m2, m3 = st.columns(3)
@@ -738,8 +859,6 @@ else:
             f"da fila que couber."
         )
 
-    # empate na fronteira (mesmo rank dentro e fora do corte)
-    ranks = list(df["Rank"])
     r_dentro = {r for r, x in zip(ranks, status) if x == "conv"}
     nomes_borda = [
         pessoas[i] for i, r, x in zip(ranking, ranks, status)
@@ -747,48 +866,322 @@ else:
     ]
     if nomes_borda:
         st.warning(
-            "Há empate na fronteira do corte: "
-            + ", ".join(nomes_borda)
-            + " está(ão) empatado(s) com quem entrou. Desempate com uma "
-              "decisão difícil (desfaça a última resposta) ou manualmente."
+            "Há empate na fronteira do corte: " + ", ".join(nomes_borda)
+            + " está(ão) empatado(s) com quem entrou. Desempate manualmente"
+            + (" ou refaça uma decisão difícil." if direto else " ou ajuste notas/limiares.")
         )
 
-    st.dataframe(df, hide_index=True, width="stretch")
+    st.dataframe(df, hide_index=True, width="stretch", column_config=cfg)
 
     with st.expander("📋 Lista de convidados (copiar)"):
         st.code(
-            "\n".join(
-                pessoas[i] + (" +1" if s.mais_um[i] else "") for i in convidados
-            ) or "(ninguém)",
+            "\n".join(pessoas[i] + (" +1" if s.mais_um[i] else "") for i in convidados)
+            or "(ninguém)",
             language=None,
         )
 
-    ui_recalcular("rc_main")
+    if direto:
+        ui_recalcular("rc_main")
 
     c1, c2 = st.columns(2)
     dados_r, ext_r, mime_r = para_excel(df, "Ranking")
-    dados_j, ext_j, mime_j = para_excel(
-        tabela_julgamentos(pessoas, s.historico), "Julgamentos"
+    if direto:
+        dados_2, ext_2, mime_2 = para_excel(tabela_julgamentos(pessoas, s.historico), "Julgamentos")
+        rot2, nome2 = "Julgamentos", "Julgamentos_convidados"
+    else:
+        dados_2, ext_2, mime_2 = para_excel(tabela_notas(), "Notas")
+        rot2, nome2 = "Notas", "Notas_convidados"
+    c1.download_button(f"📥 Ranking ({ext_r})", dados_r,
+                       file_name=f"Ranking_convidados.{ext_r}", mime=mime_r, width="stretch")
+    c2.download_button(f"📥 {rot2} ({ext_2})", dados_2,
+                       file_name=f"{nome2}.{ext_2}", mime=mime_2, width="stretch")
+
+
+# ---------------------------------------------------------------- DIRETO
+def tela_direta():
+    pessoas = s.pessoas
+    n = len(pessoas)
+    status, dado, rel = proximo_passo(n, s.ordem, s.historico)
+    maximo = max_comparacoes_merge(n)
+    perguntas = len(s.historico)
+
+    if status == "pergunta":
+        a, b = dado
+        st.subheader("2) Quem é mais importante que esteja na festa?")
+        st.progress(min(perguntas / maximo, 1.0) if maximo else 1.0)
+        st.caption(
+            f"Pergunta {perguntas + 1} • máximo teórico do merge sort: {maximo} "
+            f"(perguntas já respondidas: {perguntas}). Respostas anteriores e "
+            f"relações transitivas são reaproveitadas automaticamente."
+        )
+        if s.modo_dificil:
+            painel_dificil(a, b, pessoas)
+        else:
+            ca, cb = st.columns(2)
+            ca.button(f"👈 {pessoas[a]}", key="btn_a", on_click=responder, args=(a, b, 1),
+                      width="stretch", type="primary")
+            cb.button(f"{pessoas[b]} 👉", key="btn_b", on_click=responder, args=(a, b, 2),
+                      width="stretch", type="primary")
+            st.button("🤝 Empate (igualmente importantes)", key="btn_e",
+                      on_click=responder, args=(a, b, 0), width="stretch")
+            st.button("🧠 Decisão difícil (3 perguntas)", key="btn_dificil",
+                      on_click=abrir_dificil, width="stretch")
+            st.button("↩️ Desfazer última resposta", on_click=desfazer,
+                      disabled=not s.historico)
+    else:
+        ranking = dado
+        st.subheader("✅ Ranking final (método direto)")
+        st.caption(f"Perguntas respondidas: {perguntas} (máximo teórico: {maximo}).")
+        render_resultado(ranking, calcular_ranks(ranking, rel), {}, None, True)
+        st.button("↩️ Desfazer última resposta", on_click=desfazer,
+                  disabled=not s.historico)
+
+
+# ---------------------------------------------------------------- SIPREM
+def editor_notas(aval):
+    df = pd.DataFrame(
+        {NOMES[c]: [s.notas[aval][p][k] for p in s.pessoas] for k, c in enumerate(IDS)},
+        index=s.pessoas, dtype=float,
     )
-    c1.download_button(
-        f"📥 Ranking ({ext_r})",
-        dados_r,
-        file_name=f"Ranking_convidados.{ext_r}",
-        mime=mime_r,
-        width="stretch",
-    )
-    c2.download_button(
-        f"📥 Julgamentos ({ext_j})",
-        dados_j,
-        file_name=f"Julgamentos_convidados.{ext_j}",
-        mime=mime_j,
-        width="stretch",
-    )
-    st.button("↩️ Desfazer última resposta", on_click=desfazer,
-              disabled=not s.historico)
+    cfg = {
+        NOMES[c]: st.column_config.NumberColumn(
+            NOMES[c], min_value=0.0, max_value=10.0, step=0.5, format="%.1f")
+        for c in IDS
+    }
+    ed = st.data_editor(df, key=f"ed_{aval}_{s.pes_ver}", column_config=cfg, width="stretch")
+    mudou = False
+    for p in s.pessoas:
+        vals = [None if pd.isna(ed.loc[p, NOMES[c]]) else float(ed.loc[p, NOMES[c]]) for c in IDS]
+        if vals != s.notas[aval][p]:
+            s.notas[aval][p] = vals
+            mudou = True
+    if mudou:
+        salvar_sessao()
+
+
+def ui_config_siprem():
+    ver = s.pesos_ver
+
+    with st.expander("⚙️ Fuzzificação, limiares (q, p) e Monte Carlo"):
+        st.markdown("**Imprecisão das notas (δ)** — cada nota vira o triangular (nota−δ, nota, nota+δ).")
+        dfp = pd.DataFrame([s.prec[a] for a in s.avaliadores],
+                           index=s.avaliadores, columns=[NOMES[c] for c in IDS], dtype=float)
+        cfg = {NOMES[c]: st.column_config.NumberColumn(
+            NOMES[c], min_value=0.0, max_value=5.0, step=0.5, format="%.1f") for c in IDS}
+        ed = st.data_editor(dfp, key=f"prec_{s.pes_ver}", column_config=cfg, width="stretch")
+        novo = {a: [1.0 if pd.isna(ed.loc[a, NOMES[c]]) else float(ed.loc[a, NOMES[c]]) for c in IDS]
+                for a in s.avaliadores}
+        _set("prec", novo)
+
+        q = st.slider("q — limiar de indiferença (diferenças até q são ignoradas)",
+                      0.0, 5.0, value=float(s.q), step=0.1, key=f"q_{ver}")
+        _set("q", float(q))
+        p_min = round(float(q) + 0.1, 1)
+        p = st.slider("p — limiar de preferência (a partir de p a preferência é total)",
+                      p_min, 10.0, value=min(max(float(s.p), p_min), 10.0),
+                      step=0.1, key=f"p_{p_min}_{ver}")
+        _set("p", float(p))
+
+        mc_on = st.checkbox("Monte Carlo (probabilidade de entrar no corte)",
+                            value=s.mc_on, key=f"mcon_{ver}")
+        _set("mc_on", bool(mc_on))
+        if mc_on:
+            mc_n = st.slider("Simulações", 200, 2000, int(s.mc_n), step=100, key=f"mcn_{ver}")
+            _set("mc_n", int(mc_n))
+
+    with st.expander("⚖️ Pesos dos critérios (fuzzy)"):
+        opts = ["manual", "fahp"]
+        nomes = {"manual": "Manual (sliders da barra lateral, com incerteza ±)",
+                 "fahp": "FAHP-Express (comparações reduzidas)"}
+        modo = st.radio("Origem dos pesos", opts, index=opts.index(s.peso_modo),
+                        format_func=nomes.get, key=f"pm_{ver}")
+        _set("peso_modo", modo)
+        if modo == "manual":
+            rho = st.slider("Incerteza dos pesos (±%)", 0, 50, int(round(s.rho * 100)),
+                            step=5, key=f"rho_{ver}") / 100
+            _set("rho", float(rho))
+        else:
+            chave = st.selectbox("Critério mais importante (chave)", IDS,
+                                 index=IDS.index(s.fahp_chave), format_func=NOMES.get,
+                                 key=f"fk_{ver}")
+            _set("fahp_chave", chave)
+            comp = dict(s.fahp_comp)
+            for c in IDS:
+                if c == chave:
+                    continue
+                comp[c] = st.select_slider(
+                    f"“{NOMES[chave]}” é quantas vezes mais importante que “{NOMES[c]}”?",
+                    options=list(range(1, 10)), value=int(comp.get(c, 1)), key=f"fc_{c}_{ver}")
+            _set("fahp_comp", comp)
+            st.caption("1 = igual · 3 = moderadamente · 5 = fortemente · "
+                       "7 = muito fortemente · 9 = extremamente (Saaty fuzzy). "
+                       "Só n−1 julgamentos; os demais pares são derivados.")
+        Wl, Wm, Wu = pesos_fuzzy()
+        st.dataframe(pd.DataFrame({
+            "Critério": [NOMES[c] for c in IDS],
+            "Peso fuzzy (l, m, u)": [f"({a:.3f}, {b:.3f}, {c:.3f})" for a, b, c in zip(Wl, Wm, Wu)],
+            "Peso defuzzificado": [round(float((a + b + c) / 3), 3) for a, b, c in zip(Wl, Wm, Wu)],
+        }), hide_index=True, width="stretch")
+
+    with st.expander("👥 Avaliadores"):
+        st.caption("Cada avaliador dá suas notas; o app agrega (média fuzzy ponderada pelos pesos abaixo).")
+        pesos_av = {}
+        for a in s.avaliadores:
+            pesos_av[a] = float(st.number_input(
+                f"Peso de {a}", 0.0, 10.0, value=float(s.aval_peso[a]),
+                step=0.5, key=f"awp_{a}_{s.pes_ver}"))
+        _set("aval_peso", pesos_av)
+        st.text_input("Adicionar avaliador", key=f"novo_aval_{s.pes_ver}")
+        st.button("➕ Adicionar avaliador", on_click=adicionar_aval, key=f"addav_{s.pes_ver}")
+        st.selectbox("Remover avaliador", s.avaliadores, key=f"sel_aval_{s.pes_ver}")
+        st.button("🗑️ Remover avaliador", on_click=remover_aval,
+                  disabled=len(s.avaliadores) <= 1, key=f"remav_{s.pes_ver}")
+
+
+def tela_siprem():
+    st.subheader("2) Notas dos avaliadores (método SIPREM)")
+    st.caption("Dê uma nota de 0 a 10 a cada pessoa em cada critério:")
+    for _, nome, perg in CRITERIOS:
+        st.caption(f"• **{nome}** — {perg}")
+
+    abas = st.tabs(list(s.avaliadores))
+    for aba, a in zip(abas, s.avaliadores):
+        with aba:
+            editor_notas(a)
+
+    falta = faltantes()
+    total = len(s.avaliadores) * len(s.pessoas) * len(IDS)
+    st.progress((total - falta) / total if total else 1.0)
+    st.caption(f"Notas preenchidas: {total - falta}/{total}")
+    if falta:
+        st.button("Preencher vazios com 5", on_click=preencher_vazios)
+
+    ui_config_siprem()
+
+    if falta:
+        st.info(f"Faltam {falta} nota(s). O ranking aparece quando todas estiverem preenchidas.")
+        return
+
+    r = calcular_siprem()
+    Xl, Xm, Xu = r["X"]
+    Wl, Wm, Wu = r["W"]
+    order, phi, score = r["ranking"], r["phi"], r["score"]
+    st.subheader("✅ Ranking final (SIPREM)")
+    st.caption("Fluxo líquido fuzzy → centroide. “Fluxo mín/máx” mostram a incerteza.")
+
+    extra = {
+        "Fluxo líquido": [round(float(score[i]), 3) for i in order],
+        "Fluxo mín": [round(float(phi[i, 0]), 3) for i in order],
+        "Fluxo máx": [round(float(phi[i, 2]), 3) for i in order],
+    }
+    mc_fn = None
+    if s.mc_on:
+        mais = np.array(s.mais_um, bool)
+        mc_fn = lambda cap, pre: monte_carlo(
+            Xl, Xm, Xu, Wl, Wm, Wu, float(s.q), float(s.p), mais, int(cap), bool(pre), int(s.mc_n))
+    render_resultado(order, r["ranks"], extra, mc_fn, False)
+
+
+# ---------------------------------------------------------------- MAIN
+st.set_page_config(page_title="Ranking de Convidados", page_icon="🎉", layout="centered")
+
+if "iniciado" not in s:
+    carregar_dict({})
+    s.decidiu_retomar = not ARQ_SESSAO.exists()
+    s.erro = ""
+s.setdefault("modo_dificil", False)
+
+st.title("🎉 Quem convidar para a festa?")
+
+# ---------- Sessão anterior encontrada ----------
+if not s.decidiu_retomar:
+    st.info("Foi encontrada uma sessão anterior salva.")
+    c1, c2 = st.columns(2)
+    if c1.button("▶️ Retomar sessão", width="stretch"):
+        try:
+            carregar_dict(json.loads(ARQ_SESSAO.read_text(encoding="utf-8")))
+        except Exception:
+            st.error("Arquivo de sessão inválido; iniciando do zero.")
+            limpar_estado()
+        s.decidiu_retomar = True
+        st.rerun()
+    if c2.button("🗑️ Descartar e começar de novo", width="stretch"):
+        limpar_estado()
+        s.decidiu_retomar = True
+        st.rerun()
+    st.stop()
+
+# ---------- Sidebar ----------
+with st.sidebar:
+    st.header("Sessão")
+    if s.iniciado:
+        st.download_button(
+            "💾 Baixar sessão (JSON)",
+            json.dumps(estado_para_dict(), ensure_ascii=False, indent=1),
+            file_name="sessao_convidados.json", mime="application/json", width="stretch",
+        )
+    st.header("⚖️ Pesos dos critérios")
+    st.caption("0 = ignora. Valem para a decisão difícil (método direto) e como "
+               "pesos manuais no SIPREM.")
+    novos = {
+        c: st.slider(NOMES[c], 0, 5, value=s.pesos[c], key=f"peso_{c}_{s.pesos_ver}")
+        for c in IDS
+    }
+    if sum(novos.values()) == 0:
+        st.warning("Todos os pesos são 0: serão tratados como iguais.")
+    if novos != s.pesos:
+        s.pesos = novos
+        if s.iniciado:
+            salvar_sessao()
+
+    if s.iniciado and s.modo == "direto":
+        ui_recalcular("rc_side")
+
+    up = st.file_uploader("Carregar sessão (JSON)", type="json")
+    if up is not None and st.button("Carregar arquivo", width="stretch"):
+        try:
+            carregar_dict(json.load(up))
+            salvar_sessao()
+            st.rerun()
+        except Exception:
+            st.error("Arquivo inválido.")
+    if st.button("🔄 Reiniciar tudo", width="stretch"):
+        limpar_estado()
+        st.rerun()
+
+# ---------- Método ----------
+_opts = ["direto", "siprem"]
+_nomes = {"direto": "🆚 Direto (par a par)", "siprem": "📊 SIPREM (notas + fuzzy)"}
+_m = st.radio("Método", _opts, index=_opts.index(s.modo), format_func=_nomes.get,
+              horizontal=True, key=f"modo_{s.pesos_ver}")
+_set("modo", _m)
+
+msg = s.pop("msg_recalc", None)
+if msg:
+    st.info(msg)
+
+# ---------- Etapa 1: cadastro ----------
+if not s.iniciado:
+    st.subheader("1) Cadastre as pessoas")
+    st.text_area("Um nome por linha", key="campo_nomes", height=250,
+                 placeholder="Fulano\nCiclano +1\nBeltrano\n...")
+    st.caption("Dica: termine a linha com **+1** para quem leva acompanhante "
+               "(ocupa 2 lugares). Dá para marcar ou mudar isso depois. "
+               "O método pode ser trocado a qualquer momento.")
+    if s.erro:
+        st.error(s.erro)
+    st.button("Começar ▶️", on_click=iniciar, type="primary")
+    st.stop()
+
+# ---------- Etapa 2/3 ----------
+if s.modo == "direto":
+    tela_direta()
+else:
+    tela_siprem()
 
 ui_pessoas()
 
-with st.expander("Histórico de julgamentos"):
-    st.dataframe(tabela_julgamentos(pessoas, s.historico), hide_index=True,
-                 width="stretch")
+if s.modo == "direto":
+    with st.expander("Histórico de julgamentos"):
+        st.dataframe(tabela_julgamentos(s.pessoas, s.historico), hide_index=True,
+                     width="stretch")
