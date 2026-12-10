@@ -54,7 +54,7 @@ class Relacoes:
 
         # Julgamentos diretos (o último prevalece), nos dois sentidos
         self.direto = {}
-        for a, b, r in historico:
+        for a, b, r, *_ in historico:
             self.direto[(a, b)] = r
             self.direto[(b, a)] = INVERSO[r]
 
@@ -67,14 +67,14 @@ class Relacoes:
                 x = pai[x]
             return x
 
-        for a, b, r in historico:
+        for a, b, r, *_ in historico:
             if r == 0:
                 pai[achar(a)] = achar(b)
         self.grupo = [achar(i) for i in range(n)]
 
         # Grafo de preferência entre classes + fechamento de Warshall
         alc = np.zeros((n, n), dtype=bool)
-        for a, b, r in historico:
+        for a, b, r, *_ in historico:
             if r == 0:
                 continue
             melhor, pior = (a, b) if r == 1 else (b, a)
@@ -204,9 +204,19 @@ def limpar_estado():
 # ======================================================================
 # CALLBACKS
 # ======================================================================
-def responder(a, b, r):
-    st.session_state.historico.append((a, b, r))
+def responder(a, b, r, detalhe=None):
+    h = (a, b, r) if detalhe is None else (a, b, r, detalhe)
+    st.session_state.historico.append(h)
+    st.session_state.modo_dificil = False
     salvar_sessao()
+
+
+def abrir_dificil():
+    st.session_state.modo_dificil = True
+
+
+def fechar_dificil():
+    st.session_state.modo_dificil = False
 
 
 def desfazer():
@@ -249,7 +259,9 @@ def tabela_ranking(pessoas, ranking, rel):
 
 def tabela_julgamentos(pessoas, historico):
     linhas = []
-    for k, (a, b, r) in enumerate(historico, start=1):
+    for k, h in enumerate(historico, start=1):
+        a, b, r = h[:3]
+        detalhe = h[3] if len(h) > 3 else ""
         linhas.append(
             {
                 "Numero": k,
@@ -257,11 +269,12 @@ def tabela_julgamentos(pessoas, historico):
                 "Pessoa_B": pessoas[b],
                 "Resultado": {1: "A mais importante", 2: "B mais importante", 0: "Empate"}[r],
                 "Vencedor": pessoas[a] if r == 1 else pessoas[b] if r == 2 else "Empate",
+                "Detalhe": detalhe,
             }
         )
     return pd.DataFrame(
         linhas,
-        columns=["Numero", "Pessoa_A", "Pessoa_B", "Resultado", "Vencedor"],
+        columns=["Numero", "Pessoa_A", "Pessoa_B", "Resultado", "Vencedor", "Detalhe"],
     )
 
 
@@ -290,6 +303,69 @@ def para_excel(df, aba):
 
 
 # ======================================================================
+# BOTÃO "DECISÃO DIFÍCIL"
+# ======================================================================
+CRITERIOS = [
+    ("passado", "Passado", "Quão importante essa pessoa foi no seu passado?"),
+    ("essencial", "Essencial", "Quão essencial é ela estar na festa?"),
+    ("futuro", "Futuro", "Quanto você a vê no seu futuro?"),
+]
+
+
+def painel_dificil(a, b, pessoas):
+    st.markdown("#### 🧠 Decisão difícil")
+    st.caption("Dê uma nota de 0 a 10 para cada pessoa em cada pergunta.")
+
+    with st.expander("Pesos dos critérios (opcional)"):
+        pesos = {
+            c: st.slider(f"Peso: {nome}", 0, 5, 1, key=f"peso_{c}")
+            for c, nome, _ in CRITERIOS
+        }
+    total = sum(pesos.values())
+    if total == 0:
+        pesos = {c: 1 for c in pesos}
+        total = len(pesos)
+
+    notas = {}
+    cols = st.columns(2)
+    for col, p in zip(cols, (a, b)):
+        with col:
+            st.markdown(f"**{pessoas[p]}**")
+            for c, _, pergunta in CRITERIOS:
+                notas[(p, c)] = st.slider(
+                    pergunta, 0, 10, 5, key=f"d_{a}_{b}_{p}_{c}"
+                )
+
+    def nota_final(p):
+        return sum(pesos[c] * notas[(p, c)] for c, _, _ in CRITERIOS) / total
+
+    sa, sb = nota_final(a), nota_final(b)
+    m1, m2 = st.columns(2)
+    m1.metric(pessoas[a], f"{sa:.2f}")
+    m2.metric(pessoas[b], f"{sb:.2f}")
+
+    if abs(sa - sb) < 1e-9:
+        r = 0
+        st.info("As notas empataram: confirmar registra um empate.")
+    else:
+        r = 1 if sa > sb else 2
+
+    def fmt(p):
+        return "/".join(str(notas[(p, c)]) for c, _, _ in CRITERIOS)
+
+    detalhe = (
+        f"Difícil (passado/essencial/futuro): "
+        f"{pessoas[a]} {fmt(a)} = {sa:.2f} | {pessoas[b]} {fmt(b)} = {sb:.2f}"
+    )
+
+    c1, c2 = st.columns(2)
+    c1.button("✅ Confirmar resultado", on_click=responder, args=(a, b, r, detalhe),
+              type="primary", width="stretch", key="dif_ok")
+    c2.button("Cancelar", on_click=fechar_dificil, width="stretch",
+              key="dif_cancel")
+
+
+# ======================================================================
 # INTERFACE
 # ======================================================================
 st.set_page_config(page_title="Ranking de Convidados", page_icon="🎉", layout="centered")
@@ -300,6 +376,7 @@ if "iniciado" not in st.session_state:
     st.session_state.decidiu_retomar = not ARQ_SESSAO.exists()
     st.session_state.erro = ""
 
+st.session_state.setdefault("modo_dificil", False)
 s = st.session_state
 
 st.title("🎉 Quem convidar para a festa?")
@@ -308,7 +385,7 @@ st.title("🎉 Quem convidar para a festa?")
 if not s.decidiu_retomar:
     st.info("Foi encontrada uma sessão anterior salva.")
     c1, c2 = st.columns(2)
-    if c1.button("▶️ Retomar sessão", use_container_width=True):
+    if c1.button("▶️ Retomar sessão", width="stretch"):
         try:
             carregar_dict(json.loads(ARQ_SESSAO.read_text(encoding="utf-8")))
         except Exception:
@@ -316,7 +393,7 @@ if not s.decidiu_retomar:
             limpar_estado()
         s.decidiu_retomar = True
         st.rerun()
-    if c2.button("🗑️ Descartar e começar de novo", use_container_width=True):
+    if c2.button("🗑️ Descartar e começar de novo", width="stretch"):
         limpar_estado()
         s.decidiu_retomar = True
         st.rerun()
@@ -331,17 +408,17 @@ with st.sidebar:
             json.dumps(estado_para_dict(), ensure_ascii=False, indent=1),
             file_name="sessao_convidados.json",
             mime="application/json",
-            use_container_width=True,
+            width="stretch",
         )
     up = st.file_uploader("Carregar sessão (JSON)", type="json")
-    if up is not None and st.button("Carregar arquivo", use_container_width=True):
+    if up is not None and st.button("Carregar arquivo", width="stretch"):
         try:
             carregar_dict(json.load(up))
             salvar_sessao()
             st.rerun()
         except Exception:
             st.error("Arquivo inválido.")
-    if st.button("🔄 Reiniciar tudo", use_container_width=True):
+    if st.button("🔄 Reiniciar tudo", width="stretch"):
         limpar_estado()
         st.rerun()
 
@@ -376,15 +453,20 @@ if status == "pergunta":
         f"relações transitivas são reaproveitadas automaticamente."
     )
 
-    ca, cb = st.columns(2)
-    ca.button(f"👈 {pessoas[a]}", key="btn_a", on_click=responder, args=(a, b, 1),
-              use_container_width=True, type="primary")
-    cb.button(f"{pessoas[b]} 👉", key="btn_b", on_click=responder, args=(a, b, 2),
-              use_container_width=True, type="primary")
-    st.button("🤝 Empate (igualmente importantes)", key="btn_e",
-              on_click=responder, args=(a, b, 0), use_container_width=True)
-    st.button("↩️ Desfazer última resposta", on_click=desfazer,
-              disabled=not s.historico)
+    if s.modo_dificil:
+        painel_dificil(a, b, pessoas)
+    else:
+        ca, cb = st.columns(2)
+        ca.button(f"👈 {pessoas[a]}", key="btn_a", on_click=responder, args=(a, b, 1),
+                  width="stretch", type="primary")
+        cb.button(f"{pessoas[b]} 👉", key="btn_b", on_click=responder, args=(a, b, 2),
+                  width="stretch", type="primary")
+        st.button("🤝 Empate (igualmente importantes)", key="btn_e",
+                  on_click=responder, args=(a, b, 0), width="stretch")
+        st.button("🧠 Decisão difícil (3 perguntas)", key="btn_dificil",
+                  on_click=abrir_dificil, width="stretch")
+        st.button("↩️ Desfazer última resposta", on_click=desfazer,
+                  disabled=not s.historico)
 else:
     ranking = dado
     st.subheader("✅ Ranking final")
@@ -404,7 +486,7 @@ else:
             f"{vagas} vagas. Desempate manualmente ou desfaça a última resposta."
         )
 
-    st.dataframe(df, hide_index=True, use_container_width=True)
+    st.dataframe(df, hide_index=True, width="stretch")
 
     c1, c2 = st.columns(2)
     dados_r, ext_r, mime_r = para_excel(df, "Ranking")
@@ -416,18 +498,18 @@ else:
         dados_r,
         file_name=f"Ranking_convidados.{ext_r}",
         mime=mime_r,
-        use_container_width=True,
+        width="stretch",
     )
     c2.download_button(
         f"📥 Julgamentos ({ext_j})",
         dados_j,
         file_name=f"Julgamentos_convidados.{ext_j}",
         mime=mime_j,
-        use_container_width=True,
+        width="stretch",
     )
     st.button("↩️ Desfazer última resposta", on_click=desfazer,
               disabled=not s.historico)
 
 with st.expander("Histórico de julgamentos"):
     st.dataframe(tabela_julgamentos(pessoas, s.historico), hide_index=True,
-                 use_container_width=True)
+                 width="stretch")
