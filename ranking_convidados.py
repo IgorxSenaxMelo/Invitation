@@ -17,7 +17,7 @@ na primeira comparação sem resposta (direta ou inferida), pára e devolve o
 par pendente. Assim o estado todo é só o histórico de respostas.
 
 Executar:
-    pip install streamlit pandas numpy openpyxl
+    pip install streamlit pandas numpy xlsxwriter
     streamlit run ranking_convidados.py
 """
 
@@ -267,8 +267,12 @@ def tabela_julgamentos(pessoas, historico):
 
 def para_excel(df, aba):
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+    with pd.ExcelWriter(buf, engine="xlsxwriter") as w:
         df.to_excel(w, index=False, sheet_name=aba)
+        ws = w.sheets[aba]
+        for i, col in enumerate(df.columns):
+            largura = max([len(str(col))] + [len(str(v)) for v in df[col]]) + 2
+            ws.set_column(i, i, min(largura, 50))
     return buf.getvalue()
 
 
