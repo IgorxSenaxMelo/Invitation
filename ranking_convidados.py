@@ -34,6 +34,12 @@ import streamlit as st
 ARQ_SESSAO = Path("sessao_convidados.json")
 INVERSO = {1: 2, 2: 1, 0: 0}
 
+CRITERIOS = [
+    ("passado", "Passado", "Quão importante essa pessoa foi no seu passado?"),
+    ("essencial", "Essencial", "Quão essencial é ela estar na festa?"),
+    ("futuro", "Futuro", "Quanto você a vê no seu futuro?"),
+]
+
 
 # ======================================================================
 # NÚCLEO DO ALGORITMO
@@ -173,6 +179,7 @@ def estado_para_dict():
         "ordem": s.ordem,
         "historico": s.historico,
         "iniciado": s.iniciado,
+        "pesos": s.pesos,
     }
 
 
@@ -192,6 +199,9 @@ def carregar_dict(d):
     s.ordem = list(d["ordem"])
     s.historico = [tuple(h) for h in d["historico"]]
     s.iniciado = bool(d["iniciado"])
+    pesos = d.get("pesos") or {}
+    s.pesos = {c: int(pesos.get(c, 1)) for c, _, _ in CRITERIOS}
+    s.pesos_ver = s.get("pesos_ver", 0) + 1  # recria os sliders da sidebar
 
 
 def limpar_estado():
@@ -305,26 +315,20 @@ def para_excel(df, aba):
 # ======================================================================
 # BOTÃO "DECISÃO DIFÍCIL"
 # ======================================================================
-CRITERIOS = [
-    ("passado", "Passado", "Quão importante essa pessoa foi no seu passado?"),
-    ("essencial", "Essencial", "Quão essencial é ela estar na festa?"),
-    ("futuro", "Futuro", "Quanto você a vê no seu futuro?"),
-]
-
-
 def painel_dificil(a, b, pessoas):
     st.markdown("#### 🧠 Decisão difícil")
     st.caption("Dê uma nota de 0 a 10 para cada pessoa em cada pergunta.")
 
-    with st.expander("Pesos dos critérios (opcional)"):
-        pesos = {
-            c: st.slider(f"Peso: {nome}", 0, 5, 1, key=f"peso_{c}")
-            for c, nome, _ in CRITERIOS
-        }
+    pesos = dict(st.session_state.pesos)
     total = sum(pesos.values())
     if total == 0:
         pesos = {c: 1 for c in pesos}
         total = len(pesos)
+    st.caption(
+        "Pesos: "
+        + " · ".join(f"{nome} {pesos[c]}" for c, nome, _ in CRITERIOS)
+        + " (ajuste na barra lateral; valem para todas as decisões difíceis)"
+    )
 
     notas = {}
     cols = st.columns(2)
@@ -410,6 +414,21 @@ with st.sidebar:
             mime="application/json",
             width="stretch",
         )
+    st.header("⚖️ Pesos da decisão difícil")
+    st.caption("0 = ignora a pergunta. Valem para todas as comparações difíceis.")
+    novos = {
+        c: st.slider(
+            nome, 0, 5, value=s.pesos[c], key=f"peso_{c}_{s.pesos_ver}"
+        )
+        for c, nome, _ in CRITERIOS
+    }
+    if sum(novos.values()) == 0:
+        st.warning("Todos os pesos são 0: serão tratados como iguais.")
+    if novos != s.pesos:
+        s.pesos = novos
+        if s.iniciado:
+            salvar_sessao()
+
     up = st.file_uploader("Carregar sessão (JSON)", type="json")
     if up is not None and st.button("Carregar arquivo", width="stretch"):
         try:
