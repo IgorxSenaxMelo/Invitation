@@ -65,6 +65,10 @@ DEFAULTS = {
     "q": 0.5, "p": 3.0, "rho": 0.2,
     "peso_modo": "manual", "fahp_chave": "essencial", "fahp_comp": {},
     "mc_on": True, "mc_n": 500,
+    # pesos por exemplos (estilo FITradeoff): [[melhor, pior], ...]
+    "exemplos": [], "tol_ex": 0.0,
+    # rede de dependências: [[X, Y, "exige"|"juntos"], ...]
+    "regras": [],
 }
 
 
@@ -242,7 +246,83 @@ def fahp_express(chave, comps):
     return r[:, 0] / su, r[:, 1] / sm, r[:, 2] / sl
 
 
-def pesos_fuzzy():
+def agregar_notas():
+    """Notas fuzzy agregadas dos avaliadores: (Xl, Xm, Xu) ou None se faltar nota."""
+    if faltantes():
+        return None
+    ls, ms, us, ws = [], [], [], []
+    for a in s.avaliadores:
+        M = np.array([[float(v) for v in s.notas[a][p]] for p in s.pessoas])
+        l, m, u = fuzzificar(M, np.array(s.prec[a], float))
+        ls.append(l); ms.append(m); us.append(u); ws.append(s.aval_peso[a])
+    w = np.array(ws, float)
+    w = np.ones(len(w)) / len(w) if w.sum() == 0 else w / w.sum()
+    return (sum(wi * x for wi, x in zip(w, ls)),
+            sum(wi * x for wi, x in zip(w, ms)),
+            sum(wi * x for wi, x in zip(w, us)))
+
+
+@st.cache_data(show_spinner=False)
+def espaco_viavel(Xn, pares, tol, n_amostras=200000):
+    """Região de pesos compatível com os exemplos (estilo FITradeoff).
+    Cada exemplo 'A melhor que B' impõe  w·(x_A − x_B) ≥ −tol  (x em 0–1).
+    Amostra o simplex (Dirichlet uniforme) e mantém os pesos que cumprem
+    todas as restrições. Retorna faixa (mín, média, máx) e uma amostra."""
+    rng = np.random.default_rng(2026)
+    k = Xn.shape[1]
+    W = rng.dirichlet(np.ones(k), n_amostras)
+    ok = np.ones(n_amostras, bool)
+    for a, b in pares:
+        ok &= (W @ (Xn[a] - Xn[b])) >= -tol
+    V = W[ok]
+    nv = len(V)
+    if nv == 0:
+        return {"n_viavel": 0, "frac": 0.0, "pool": None,
+                "wmin": None, "wmean": None, "wmax": None}
+    pool = V if nv <= 3000 else V[rng.choice(nv, 3000, replace=False)]
+    return {"n_viavel": nv, "frac": nv / n_amostras, "pool": pool,
+            "wmin": V.min(0), "wmean": V.mean(0), "wmax": V.max(0)}
+
+
+def pares_de_exemplos():
+    idx = {p: i for i, p in enumerate(s.pessoas)}
+    return tuple((idx[a], idx[b]) for a, b in s.exemplos if a in idx and b in idx)
+
+
+def pesos_por_exemplos(Xm):
+    if Xm is None:
+        return None
+    return espaco_viavel(np.asarray(Xm) / 10.0, pares_de_exemplos(), float(s.tol_ex))
+
+
+def analise_pares(Xn, pool, excluir):
+    """Para cada par (i, j): fração dos pesos viáveis em que i >= j.
+    Retorna (nº de pares ainda indeterminados, melhor par a perguntar).
+    Melhor par = o que divide a região viável mais perto de 50/50."""
+    pool = pool[:1000]
+    S = pool @ Xn.T                                   # (K, n)
+    n = Xn.shape[0]
+    indet, melhor, dist = 0, None, 9.0
+    for i in range(n):
+        f = (S[:, [i]] >= S).mean(0)                  # fração em que i >= j
+        for j in range(i + 1, n):
+            if np.allclose(Xn[i], Xn[j]) or (i, j) in excluir or (j, i) in excluir:
+                continue
+            if 0.02 < f[j] < 0.98:
+                indet += 1
+                d = abs(f[j] - 0.5)
+                if d < dist:
+                    dist, melhor = d, (i, j, float(f[j]))
+    return indet, melhor
+
+
+def pesos_fuzzy(Xm=None):
+    if s.peso_modo == "exemplos":
+        ev = pesos_por_exemplos(Xm)
+        if ev is not None and ev["n_viavel"] > 0:
+            return ev["wmin"], ev["wmean"], ev["wmax"]
+        w = np.ones(len(IDS)) / len(IDS)  # sem notas completas / inviável
+        return w.copy(), w, w.copy()
     if s.peso_modo == "fahp":
         k = IDS.index(s.fahp_chave)
         comps = [1 if i == k else int(s.fahp_comp.get(IDS[i], 1)) for i in range(len(IDS))]
@@ -294,7 +374,7 @@ def amostrar_tri(rng, l, m, u):
 
 
 @st.cache_data(show_spinner=False)
-def monte_carlo(Xl, Xm, Xu, Wl, Wm, Wu, q, p, mais_um, capacidade, preencher, n_iter):
+def monte_carlo(Xl, Xm, Xu, Wl, Wm, Wu, q, p, mais_um, capacidade, preencher, n_iter, Wpool=None, fechos=None):
     """Sorteia notas e pesos dentro dos números fuzzy, refaz o PROMETHEE e o
     corte. Retorna P(convidar) e faixa de posição (5%–95%) por pessoa."""
     rng = np.random.default_rng(2026)
@@ -303,16 +383,19 @@ def monte_carlo(Xl, Xm, Xu, Wl, Wm, Wu, q, p, mais_um, capacidade, preencher, n_
     conv = np.zeros(n)
     for t in range(n_iter):
         X = amostrar_tri(rng, Xl, Xm, Xu)
-        w = amostrar_tri(rng, Wl, Wm, Wu)
-        w = w / w.sum() if w.sum() > 0 else np.ones_like(w) / len(w)
+        if Wpool is not None:      # pesos sorteados da região viável (exemplos)
+            w = Wpool[rng.integers(len(Wpool))]
+        else:
+            w = amostrar_tri(rng, Wl, Wm, Wu)
+            w = w / w.sum() if w.sum() > 0 else np.ones_like(w) / len(w)
         pi = (pref(X[:, None, :] - X[None, :, :], q, p) * w).sum(-1)
         np.fill_diagonal(pi, 0)
         phi = (pi.sum(1) - pi.sum(0)) / max(n - 1, 1)
         order = np.argsort(-phi, kind="stable")
         pos[t, order] = np.arange(1, n + 1)
-        status, _ = calcular_corte(order, mais_um, capacidade, preencher)
+        status, _, _ = calcular_corte(order, mais_um, capacidade, preencher, fechos)
         for alt, st_ in zip(order, status):
-            if st_ == "conv":
+            if st_ in ("conv", "arrasto"):
                 conv[alt] += 1
     return {
         "prob": conv / n_iter,
@@ -331,25 +414,20 @@ def confianca(prob):
 
 def calcular_siprem():
     """Pipeline completo. Retorna dict com ranking, ranks, fuzzy etc."""
-    ls, ms, us, ws = [], [], [], []
-    for a in s.avaliadores:
-        M = np.array([[float(v) for v in s.notas[a][p]] for p in s.pessoas])
-        l, m, u = fuzzificar(M, np.array(s.prec[a], float))
-        ls.append(l); ms.append(m); us.append(u); ws.append(s.aval_peso[a])
-    w = np.array(ws, float)
-    w = np.ones(len(w)) / len(w) if w.sum() == 0 else w / w.sum()
-    Xl = sum(wi * x for wi, x in zip(w, ls))
-    Xm = sum(wi * x for wi, x in zip(w, ms))
-    Xu = sum(wi * x for wi, x in zip(w, us))
-    Wl, Wm, Wu = pesos_fuzzy()
+    Xl, Xm, Xu = agregar_notas()
+    Wl, Wm, Wu = pesos_fuzzy(Xm)
+    Wpool = None
+    if s.peso_modo == "exemplos":
+        ev = pesos_por_exemplos(Xm)
+        if ev is not None and ev["n_viavel"] > 0:
+            Wpool = ev["pool"]
     phi = promethee_fuzzy(Xl, Xm, Xu, Wl, Wm, Wu, s.q, s.p)
     score = phi.mean(axis=1)                      # centroide (l+m+u)/3
     order = [int(i) for i in np.argsort(-score, kind="stable")]
     return {
-        "X": (Xl, Xm, Xu), "W": (Wl, Wm, Wu), "phi": phi, "score": score,
-        "ranking": order, "ranks": ranks_de_scores(order, score),
+        "X": (Xl, Xm, Xu), "W": (Wl, Wm, Wu), "Wpool": Wpool, "phi": phi,
+        "score": score, "ranking": order, "ranks": ranks_de_scores(order, score),
     }
-
 
 
 # ======================================================================
@@ -409,10 +487,16 @@ def carregar_dict(d):
     s.mc_n, s.mc_on = int(s.mc_n), bool(s.mc_on)
     if s.modo not in ("direto", "siprem"):
         s.modo = "direto"
-    if s.peso_modo not in ("manual", "fahp"):
+    if s.peso_modo not in ("manual", "fahp", "exemplos"):
         s.peso_modo = "manual"
     if s.fahp_chave not in IDS:
         s.fahp_chave = IDS[1]
+    s.exemplos = [[str(e[0]), str(e[1])] for e in s.exemplos
+                  if len(e) == 2 and e[0] in s.pessoas and e[1] in s.pessoas and e[0] != e[1]]
+    s.tol_ex = float(s.tol_ex)
+    s.regras = [[str(r[0]), str(r[1]), str(r[2])] for r in s.regras
+                if len(r) == 3 and r[0] in s.pessoas and r[1] in s.pessoas
+                and r[0] != r[1] and r[2] in ("exige", "juntos")]
     s.aval_peso = {a: float(s.aval_peso.get(a, 1.0)) for a in s.avaliadores}
     s.prec = {a: [float(x) for x in (s.prec.get(a) or [1, 1, 1])][:3] for a in s.avaliadores}
     sincronizar_estrutura()
@@ -531,6 +615,8 @@ def remover_pessoa():
         if idx not in (h[0], h[1])
     ]
     s.ordem = [novo(i) for i in s.ordem if i != idx]
+    s.exemplos = [e for e in s.exemplos if nome not in e]
+    s.regras = [r for r in s.regras if nome not in r[:2]]
     del s.pessoas[idx]
     del s.mais_um[idx]
     sincronizar_estrutura()
@@ -562,6 +648,83 @@ def remover_aval():
     salvar_sessao()
 
 
+def adicionar_regra(tipo):
+    x, y = s.get(f"rg_x_{s.pes_ver}"), s.get(f"rg_y_{s.pes_ver}")
+    if not x or not y or x == y:
+        s.msg_regra = "Escolha duas pessoas diferentes."
+        return
+    ja = any(
+        (r[2] == tipo and r[0] == x and r[1] == y)
+        or (tipo == "juntos" and r[2] == "juntos" and r[0] == y and r[1] == x)
+        for r in s.regras
+    )
+    if ja:
+        s.msg_regra = "Essa regra já existe."
+        return
+    s.regras.append([x, y, tipo])
+    salvar_sessao()
+
+
+def remover_regra(i):
+    if 0 <= i < len(s.regras):
+        del s.regras[i]
+        salvar_sessao()
+
+
+def registrar_exemplo():
+    a, b = s.get(f"ex_a_{s.pes_ver}"), s.get(f"ex_b_{s.pes_ver}")
+    if not a or not b or a == b:
+        s.msg_ex = "Escolha duas pessoas diferentes."
+        return
+    if [a, b] in s.exemplos:
+        s.msg_ex = "Esse exemplo já foi registrado."
+        return
+    s.exemplos.append([a, b])
+    salvar_sessao()
+
+
+def remover_exemplo(i):
+    if 0 <= i < len(s.exemplos):
+        del s.exemplos[i]
+        salvar_sessao()
+
+
+def importar_exemplos():
+    novos = 0
+    for h in s.historico:
+        a, b, r = h[:3]
+        if r == 0:
+            continue
+        melhor, pior = (a, b) if r == 1 else (b, a)
+        par = [s.pessoas[melhor], s.pessoas[pior]]
+        if par not in s.exemplos:
+            s.exemplos.append(par)
+            novos += 1
+    s.msg_ex = f"{novos} julgamento(s) do método direto importado(s) como exemplos."
+    salvar_sessao()
+
+
+def sugerir_par():
+    agg = agregar_notas()
+    if agg is None:
+        return
+    ev = pesos_por_exemplos(agg[1])
+    if ev["n_viavel"] == 0:
+        s.msg_ex = "Os exemplos atuais são inconsistentes; remova algum antes de pedir sugestão."
+        return
+    idx = {p: i for i, p in enumerate(s.pessoas)}
+    excl = {(idx[a], idx[b]) for a, b in s.exemplos}
+    indet, par = analise_pares(agg[1] / 10.0, ev["pool"], excl)
+    if par is None:
+        s.msg_ex = "Nenhum par informativo restante: os pesos já estão bem definidos."
+        return
+    i, j, f = par
+    s[f"ex_a_{s.pes_ver}"] = s.pessoas[i]
+    s[f"ex_b_{s.pes_ver}"] = s.pessoas[j]
+    s.msg_ex = (f"Sugestão: {s.pessoas[i]} × {s.pessoas[j]} — {f*100:.0f}% dos pesos "
+                f"viáveis preferem {s.pessoas[i]}. Diga quem é melhor e registre.")
+
+
 def faltantes():
     return sum(v is None for a in s.avaliadores for p in s.pessoas for v in s.notas[a][p])
 
@@ -574,23 +737,64 @@ def preencher_vazios():
     salvar_sessao()
 
 
-def calcular_corte(ranking, mais_um, capacidade, preencher):
-    """Percorre o ranking ocupando lugares (+1 ocupa 2).
-    Retorna (status por posição, lugares usados).
-    status: 'conv' | 'nao_cabe' (precisa de 2 e só resta 1) | 'fora'."""
+def fechos_de():
+    """Fecho transitivo das regras: fechos[i] = índices que PRECISAM vir
+    junto se i for convidado (excluindo o próprio i). 'juntos' vale nos dois sentidos."""
+    idx = {p: i for i, p in enumerate(s.pessoas)}
+    n = len(s.pessoas)
+    adj = [set() for _ in range(n)]
+    for x, y, t in s.regras:
+        if x in idx and y in idx:
+            adj[idx[x]].add(idx[y])
+            if t == "juntos":
+                adj[idx[y]].add(idx[x])
+    fechos = []
+    for i in range(n):
+        vistos, pilha = set(), [i]
+        while pilha:
+            u = pilha.pop()
+            for v in adj[u]:
+                if v not in vistos and v != i:
+                    vistos.add(v)
+                    pilha.append(v)
+        fechos.append(tuple(sorted(vistos)))
+    return tuple(fechos)
+
+
+def custo_grupo(alt, mais_um, fechos):
+    return sum(2 if mais_um[g] else 1 for g in (alt, *(fechos[alt] if fechos else ())))
+
+
+def calcular_corte(ranking, mais_um, capacidade, preencher, fechos=None):
+    """Percorre o ranking ocupando lugares (+1 ocupa 2). Convidar X também
+    convida (e ocupa lugares de) quem X exige (fecho das regras).
+    Retorna (status por posição, lugares usados, puxado).
+    status: 'conv' (entrou por mérito) | 'arrasto' (entrou porque alguém o exige)
+            | 'nao_cabe' (ele + quem exige não cabem) | 'fora'.
+    puxado[y] = índice de quem trouxe y."""
     usados, status, parou = 0, [], False
+    convidados, puxado = set(), {}
     for alt in ranking:
-        custo = 2 if mais_um[alt] else 1
+        alt = int(alt)
+        if alt in convidados:
+            status.append("arrasto")
+            continue
         if parou:
             status.append("fora")
-        elif usados + custo <= capacidade:
+            continue
+        grupo = [alt] + [y for y in (fechos[alt] if fechos else ()) if y not in convidados]
+        custo = sum(2 if mais_um[g] else 1 for g in grupo)
+        if usados + custo <= capacidade:
             usados += custo
+            convidados.update(grupo)
+            for g in grupo[1:]:
+                puxado[g] = alt
             status.append("conv")
         else:
-            status.append("nao_cabe" if custo == 2 else "fora")
+            status.append("nao_cabe" if (custo > 1 and usados < capacidade) else "fora")
             if not preencher:
                 parou = True
-    return status, usados
+    return status, usados, puxado
 
 
 # ======================================================================
@@ -799,6 +1003,50 @@ def ui_pessoas():
         )
 
 
+def dot_rede(ranking, status):
+    """Grafo (DOT) das regras, com nós coloridos pelo resultado do corte."""
+    esc = lambda t: str(t).replace("\\", "\\\\").replace('"', '\\"')
+    cor = {"conv": "#c8e6c9", "arrasto": "#fff3b0", "nao_cabe": "#ffe0b2", "fora": "#eeeeee"}
+    por_nome = {s.pessoas[i]: x for i, x in zip(ranking, status)}
+    nos = {n for r in s.regras for n in r[:2]}
+    linhas = ["digraph G {", "rankdir=LR;",
+              'node [shape=box, style="rounded,filled", fontname="Helvetica"];']
+    for n in sorted(nos):
+        linhas.append(f'"{esc(n)}" [fillcolor="{cor[por_nome.get(n, "fora")]}"];')
+    for x, y, t in s.regras:
+        extra = " [dir=both]" if t == "juntos" else ""
+        linhas.append(f'"{esc(x)}" -> "{esc(y)}"{extra};')
+    linhas.append("}")
+    return "\n".join(linhas)
+
+
+def ui_regras():
+    ver = s.pes_ver
+    msg = s.pop("msg_regra", None)
+    with st.expander(f"🔗 Regras entre convidados ({len(s.regras)})", expanded=bool(msg)):
+        st.caption(
+            "Rede de dependências: “se eu convidar X, tenho que convidar Y”. O ranking "
+            "não muda; a regra afeta o corte: quem é exigido entra junto e ocupa lugares "
+            "(inclusive o +1 dele). Regras encadeiam: X→Y e Y→Z trazem Z também."
+        )
+        if msg:
+            st.warning(msg)
+        c1, c2 = st.columns(2)
+        c1.selectbox("Se eu convidar…", s.pessoas, key=f"rg_x_{ver}")
+        c2.selectbox("…tenho que convidar", s.pessoas,
+                     index=min(1, len(s.pessoas) - 1), key=f"rg_y_{ver}")
+        b1, b2 = st.columns(2)
+        b1.button("➕ X exige Y", on_click=adicionar_regra, args=("exige",),
+                  key=f"rgex_{ver}", width="stretch")
+        b2.button("🤝 X e Y juntos", on_click=adicionar_regra, args=("juntos",),
+                  key=f"rgju_{ver}", width="stretch")
+        for i, (x, y, t) in enumerate(s.regras):
+            r1, r2 = st.columns([8, 1])
+            r1.write(f"{i + 1}. **{x}** exige **{y}**" if t == "exige"
+                     else f"{i + 1}. **{x}** e **{y}** vão juntos")
+            r2.button("✕", key=f"rgrm_{i}_{ver}", on_click=remover_regra, args=(i,))
+
+
 def render_resultado(ranking, ranks, extra, mc_fn, direto):
     """Tela de resultado compartilhada pelos dois métodos."""
     pessoas = s.pessoas
@@ -818,7 +1066,7 @@ def render_resultado(ranking, ranks, extra, mc_fn, direto):
         s.vagas = capacidade
         salvar_sessao()
 
-    if any(s.mais_um):
+    if any(s.mais_um) or s.regras:
         novo_pre = st.checkbox(
             "Preencher lugares que sobrarem com o próximo da fila que couber",
             value=s.preencher, key="chk_preencher",
@@ -827,13 +1075,24 @@ def render_resultado(ranking, ranks, extra, mc_fn, direto):
             s.preencher = novo_pre
             salvar_sessao()
 
-    status, usados = calcular_corte(ranking, s.mais_um, capacidade, s.preencher)
+    fechos = fechos_de()
+    status, usados, puxado = calcular_corte(
+        ranking, s.mais_um, capacidade, s.preencher, fechos)
     rotulo = {"conv": "✅ Convidar",
-              "nao_cabe": "⚠️ Não cabe (+1 precisa de 2 lugares)",
+              "nao_cabe": "⚠️ Não cabe (+1 / quem exige não cabem)",
               "fora": "—"}
+
+    def rot(i, x):
+        if x == "arrasto":
+            return f"🔗 Convidar (exigido por {pessoas[puxado[i]]})" if i in puxado else "🔗 Convidar"
+        return rotulo[x]
+
     df["+1"] = ["✓" if s.mais_um[i] else "" for i in ranking]
     df["Lugares"] = [2 if s.mais_um[i] else 1 for i in ranking]
-    df["Convidar?"] = [rotulo[x] for x in status]
+    df["Exige"] = [", ".join(pessoas[y] for y in fechos[i]) for i in ranking]
+    df["Convidar?"] = [rot(i, x) for i, x in zip(ranking, status)]
+    if not s.regras:
+        df = df.drop(columns=["Exige"])
 
     cfg = {}
     if mc_fn is not None:
@@ -844,7 +1103,7 @@ def render_resultado(ranking, ranks, extra, mc_fn, direto):
         cfg["P(convidar)"] = st.column_config.ProgressColumn(
             "P(convidar)", min_value=0, max_value=100, format="%d%%")
 
-    convidados = [i for i, x in zip(ranking, status) if x == "conv"]
+    convidados = [i for i, x in zip(ranking, status) if x in ("conv", "arrasto")]
     acomp = sum(1 for i in convidados if s.mais_um[i])
     m1, m2, m3 = st.columns(3)
     m1.metric("Lugares usados", f"{usados}/{capacidade}")
@@ -854,15 +1113,15 @@ def render_resultado(ranking, ranks, extra, mc_fn, direto):
     if "nao_cabe" in status and not s.preencher:
         i_nc = ranking[status.index("nao_cabe")]
         st.info(
-            f"Sobra {capacidade - usados} lugar, mas {pessoas[i_nc]} leva +1 e "
-            f"não cabe. Marque “Preencher lugares…” para chamar o próximo "
-            f"da fila que couber."
+            f"Sobram {capacidade - usados} lugar(es), mas {pessoas[i_nc]} precisa de "
+            f"{custo_grupo(i_nc, s.mais_um, fechos)} (contando +1 e quem ele exige) e "
+            f"não cabe. Marque “Preencher lugares…” para chamar o próximo da fila que couber."
         )
 
     r_dentro = {r for r, x in zip(ranks, status) if x == "conv"}
     nomes_borda = [
         pessoas[i] for i, r, x in zip(ranking, ranks, status)
-        if x != "conv" and r in r_dentro
+        if x not in ("conv", "arrasto") and r in r_dentro
     ]
     if nomes_borda:
         st.warning(
@@ -872,6 +1131,12 @@ def render_resultado(ranking, ranks, extra, mc_fn, direto):
         )
 
     st.dataframe(df, hide_index=True, width="stretch", column_config=cfg)
+
+    if s.regras:
+        with st.expander("🕸️ Rede de dependências"):
+            st.graphviz_chart(dot_rede(ranking, status))
+            st.caption("🟢 convidado · 🟡 trazido por uma regra · 🟠 não cabe · ⚪ fora. "
+                       "Seta X → Y: convidar X exige convidar Y; seta dupla: vão juntos.")
 
     with st.expander("📋 Lista de convidados (copiar)"):
         st.code(
@@ -959,6 +1224,59 @@ def editor_notas(aval):
         salvar_sessao()
 
 
+def ui_exemplos(Xm):
+    ver = s.pes_ver
+    msg = s.pop("msg_ex", None)
+    if Xm is None:
+        st.info("Preencha todas as notas para usar este modo: os pesos são "
+                "aprendidos a partir das notas.")
+        return
+    st.caption(
+        "Escolha duas pessoas e diga qual é **melhor** (mais importante na festa). "
+        "Cada resposta restringe os pesos possíveis dos critérios; o app calcula a "
+        "região viável e aplica os pesos a todas as pessoas."
+    )
+    if msg:
+        st.info(msg)
+    c1, c2 = st.columns(2)
+    c1.selectbox("Pessoa melhor", s.pessoas, key=f"ex_a_{ver}")
+    c2.selectbox("Pessoa pior", s.pessoas, index=min(1, len(s.pessoas) - 1), key=f"ex_b_{ver}")
+    b1, b2 = st.columns(2)
+    b1.button("✅ Registrar: melhor > pior", on_click=registrar_exemplo,
+              key=f"exreg_{ver}", type="primary", width="stretch")
+    b2.button("💡 Sugerir par informativo", on_click=sugerir_par,
+              key=f"exsug_{ver}", width="stretch")
+    tem_dir = any(h[2] != 0 for h in s.historico)
+    st.button("📥 Importar julgamentos do método direto", on_click=importar_exemplos,
+              disabled=not tem_dir, key=f"eximp_{ver}", width="stretch")
+
+    for i, (a, b) in enumerate(s.exemplos):
+        r1, r2 = st.columns([8, 1])
+        r1.write(f"{i + 1}. **{a}** > **{b}**")
+        r2.button("✕", key=f"exrm_{i}_{ver}", on_click=remover_exemplo, args=(i,))
+
+    tol = st.slider("Tolerância a inconsistência (0 = estrito)", 0.0, 0.2,
+                    float(s.tol_ex), step=0.01, key=f"tolex_{s.pesos_ver}")
+    _set("tol_ex", float(tol))
+
+    ev = pesos_por_exemplos(Xm)
+    if ev["n_viavel"] == 0:
+        st.error("Nenhum vetor de pesos satisfaz todos os exemplos (um modelo de "
+                 "soma ponderada não consegue reproduzi-los). Remova o último "
+                 "exemplo ou aumente a tolerância.")
+        return
+    excl = {(pessoa_idx, pior_idx) for pessoa_idx, pior_idx in pares_de_exemplos()}
+    indet, _ = analise_pares(np.asarray(Xm) / 10.0, ev["pool"], excl)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Exemplos", len(s.exemplos))
+    m2.metric("Espaço de pesos viável", f"{ev['frac'] * 100:.1f}%")
+    m3.metric("Pares indeterminados", indet)
+    if ev["n_viavel"] < 30:
+        st.warning("Região viável muito estreita (poucas amostras): as faixas abaixo são aproximadas.")
+    st.caption("Pares indeterminados = pares de pessoas cuja ordem ainda depende de quais pesos "
+               "viáveis forem os verdadeiros. Quando chega perto de 0, os pesos estão definidos.")
+
+
 def ui_config_siprem():
     ver = s.pesos_ver
 
@@ -990,9 +1308,12 @@ def ui_config_siprem():
             _set("mc_n", int(mc_n))
 
     with st.expander("⚖️ Pesos dos critérios (fuzzy)"):
-        opts = ["manual", "fahp"]
+        agg = agregar_notas()
+        Xm_ui = agg[1] if agg else None
+        opts = ["manual", "fahp", "exemplos"]
         nomes = {"manual": "Manual (sliders da barra lateral, com incerteza ±)",
-                 "fahp": "FAHP-Express (comparações reduzidas)"}
+                 "fahp": "FAHP-Express (comparações reduzidas)",
+                 "exemplos": "Por exemplos (estilo FITradeoff): diga quem é melhor"}
         modo = st.radio("Origem dos pesos", opts, index=opts.index(s.peso_modo),
                         format_func=nomes.get, key=f"pm_{ver}")
         _set("peso_modo", modo)
@@ -1000,7 +1321,7 @@ def ui_config_siprem():
             rho = st.slider("Incerteza dos pesos (±%)", 0, 50, int(round(s.rho * 100)),
                             step=5, key=f"rho_{ver}") / 100
             _set("rho", float(rho))
-        else:
+        elif modo == "fahp":
             chave = st.selectbox("Critério mais importante (chave)", IDS,
                                  index=IDS.index(s.fahp_chave), format_func=NOMES.get,
                                  key=f"fk_{ver}")
@@ -1016,7 +1337,9 @@ def ui_config_siprem():
             st.caption("1 = igual · 3 = moderadamente · 5 = fortemente · "
                        "7 = muito fortemente · 9 = extremamente (Saaty fuzzy). "
                        "Só n−1 julgamentos; os demais pares são derivados.")
-        Wl, Wm, Wu = pesos_fuzzy()
+        else:
+            ui_exemplos(Xm_ui)
+        Wl, Wm, Wu = pesos_fuzzy(Xm_ui)
         st.dataframe(pd.DataFrame({
             "Critério": [NOMES[c] for c in IDS],
             "Peso fuzzy (l, m, u)": [f"({a:.3f}, {b:.3f}, {c:.3f})" for a, b, c in zip(Wl, Wm, Wu)],
@@ -1068,6 +1391,16 @@ def tela_siprem():
     order, phi, score = r["ranking"], r["phi"], r["score"]
     st.subheader("✅ Ranking final (SIPREM)")
     st.caption("Fluxo líquido fuzzy → centroide. “Fluxo mín/máx” mostram a incerteza.")
+    if s.peso_modo == "exemplos":
+        ev = pesos_por_exemplos(Xm)
+        if ev["n_viavel"] == 0:
+            st.warning("Os exemplos de pesos são inconsistentes; usando pesos iguais. "
+                       "Ajuste em “Pesos dos critérios”.")
+        else:
+            st.caption(f"Pesos aprendidos de {len(s.exemplos)} comparação(ões): "
+                       + " · ".join(f"{NOMES[c]} {ev['wmean'][k]:.2f} "
+                                    f"[{ev['wmin'][k]:.2f}–{ev['wmax'][k]:.2f}]"
+                                    for k, c in enumerate(IDS)))
 
     extra = {
         "Fluxo líquido": [round(float(score[i]), 3) for i in order],
@@ -1077,8 +1410,10 @@ def tela_siprem():
     mc_fn = None
     if s.mc_on:
         mais = np.array(s.mais_um, bool)
+        pool = r["Wpool"]
         mc_fn = lambda cap, pre: monte_carlo(
-            Xl, Xm, Xu, Wl, Wm, Wu, float(s.q), float(s.p), mais, int(cap), bool(pre), int(s.mc_n))
+            Xl, Xm, Xu, Wl, Wm, Wu, float(s.q), float(s.p), mais, int(cap), bool(pre),
+            int(s.mc_n), pool, fechos_de())
     render_resultado(order, r["ranks"], extra, mc_fn, False)
 
 
@@ -1180,6 +1515,7 @@ else:
     tela_siprem()
 
 ui_pessoas()
+ui_regras()
 
 if s.modo == "direto":
     with st.expander("Histórico de julgamentos"):
