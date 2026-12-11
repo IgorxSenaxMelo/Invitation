@@ -67,6 +67,7 @@ DEFAULTS = {
     "mc_on": True, "mc_n": 500,
     # pesos por exemplos (estilo FITradeoff): [[melhor, pior], ...]
     "exemplos": [], "tol_ex": 0.0,
+    "ex_objetivo": "decisao", "tol_w": 0.10, "ex_pulados": [],
     # rede de dependências: [[X, Y, "exige"|"juntos"], ...]
     "regras": [],
 }
@@ -316,6 +317,78 @@ def analise_pares(Xn, pool, excluir):
     return indet, melhor
 
 
+@st.cache_data(show_spinner=False)
+def melhor_pergunta(Xn, pool, excluir, objetivo, mais_um, capacidade, preencher, fechos):
+    """Escolhe a próxima comparação que mais rápido encerra o processo.
+    objetivo 'decisao': maximiza a pureza esperada do conjunto de convidados
+                        (menos perguntas até a decisão ficar determinada);
+    objetivo 'pesos'  : minimiza a largura esperada da região de pesos.
+    Só considera pares cuja resposta ainda é incerta (2%–98% dos pesos viáveis)
+    e avalia (lookahead de 1 passo, sim/não) os 80 mais equilibrados."""
+    pool = pool[:1000]
+    K, n = len(pool), Xn.shape[0]
+    S = pool @ Xn.T                                   # valor de cada pessoa em cada peso
+    # decisão (conjunto de convidados) sob cada vetor de pesos viável
+    ids, sid = {}, np.zeros(K, int)
+    for k in range(K):
+        ordem = np.argsort(-S[k], kind="stable")
+        status, _, _ = calcular_corte(ordem, mais_um, capacidade, preencher, fechos)
+        conj = frozenset(int(a) for a, x in zip(ordem, status) if x in ("conv", "arrasto"))
+        sid[k] = ids.setdefault(conj, len(ids))
+    conjuntos = list(ids)
+    cont = np.bincount(sid, minlength=len(ids))
+    pureza = float(cont.max() / K)
+    modal = sorted(conjuntos[int(cont.argmax())])
+
+    ex = set(excluir) | {(b, a) for a, b in excluir}
+    cand = []
+    for i in range(n):
+        f = (S[:, [i]] >= S).mean(0)                  # fração em que i >= j
+        for j in range(i + 1, n):
+            if (i, j) in ex or np.allclose(Xn[i], Xn[j]):
+                continue
+            if 0.02 < f[j] < 0.98:
+                cand.append((abs(f[j] - 0.5), i, j, float(f[j])))
+    cand.sort()
+    melhor = None
+    for _, i, j, f in cand[:80]:
+        yes = S[:, i] >= S[:, j]
+        if objetivo == "pesos":
+            def diam(m):
+                return float((pool[m].max(0) - pool[m].min(0)).sum()) if m.any() else 0.0
+            chave = (yes.sum() * diam(yes) + (~yes).sum() * diam(~yes)) / K
+        else:
+            my = np.bincount(sid[yes], minlength=len(ids)).max() if yes.any() else 0
+            mn = np.bincount(sid[~yes], minlength=len(ids)).max() if (~yes).any() else 0
+            chave = -(my + mn) / K
+        if melhor is None or chave < melhor[0]:
+            melhor = (chave, i, j, f)
+    return {"pureza": pureza, "modal": modal, "n_conjuntos": len(ids),
+            "par": None if melhor is None else (melhor[1], melhor[2], melhor[3]),
+            "pool_n": K}
+
+
+@st.cache_data(show_spinner=False)
+def exemplos_redundantes(Xn, pares, tol, n_amostras=200000):
+    """Marca (True) os exemplos que não mudam a região viável (redundantes),
+    removendo-os um a um: sobra o conjunto mínimo que define os mesmos pesos."""
+    rng = np.random.default_rng(2026)
+    W = rng.dirichlet(np.ones(Xn.shape[1]), n_amostras)
+    viol = np.zeros(n_amostras, np.int16)
+    masks = []
+    for a, b in pares:
+        m = (W @ (Xn[a] - Xn[b])) < -tol              # True = viola o exemplo
+        masks.append(m)
+        viol += m
+    red = []
+    for m in masks:
+        unico = bool(np.any((viol == 1) & m))         # só ele exclui alguma amostra?
+        red.append(not unico)
+        if not unico:
+            viol -= m
+    return tuple(red)
+
+
 def pesos_fuzzy(Xm=None):
     if s.peso_modo == "exemplos":
         ev = pesos_por_exemplos(Xm)
@@ -494,6 +567,11 @@ def carregar_dict(d):
     s.exemplos = [[str(e[0]), str(e[1])] for e in s.exemplos
                   if len(e) == 2 and e[0] in s.pessoas and e[1] in s.pessoas and e[0] != e[1]]
     s.tol_ex = float(s.tol_ex)
+    s.tol_w = float(s.tol_w)
+    if s.ex_objetivo not in ("decisao", "pesos"):
+        s.ex_objetivo = "decisao"
+    s.ex_pulados = [[str(e[0]), str(e[1])] for e in s.ex_pulados
+                    if len(e) == 2 and e[0] in s.pessoas and e[1] in s.pessoas]
     s.regras = [[str(r[0]), str(r[1]), str(r[2])] for r in s.regras
                 if len(r) == 3 and r[0] in s.pessoas and r[1] in s.pessoas
                 and r[0] != r[1] and r[2] in ("exige", "juntos")]
@@ -616,6 +694,7 @@ def remover_pessoa():
     ]
     s.ordem = [novo(i) for i in s.ordem if i != idx]
     s.exemplos = [e for e in s.exemplos if nome not in e]
+    s.ex_pulados = [e for e in s.ex_pulados if nome not in e]
     s.regras = [r for r in s.regras if nome not in r[:2]]
     del s.pessoas[idx]
     del s.mais_um[idx]
@@ -704,6 +783,24 @@ def importar_exemplos():
     salvar_sessao()
 
 
+def capacidade_atual():
+    total = len(s.pessoas) + sum(s.mais_um)
+    padrao = s.vagas if s.vagas > 0 else max(1, total // 2)
+    return min(max(padrao, 1), total)
+
+
+def calcular_proxima(Xm, ev):
+    idx = {p: i for i, p in enumerate(s.pessoas)}
+    excl = set(pares_de_exemplos())
+    for a, b in s.ex_pulados:
+        if a in idx and b in idx:
+            excl.add((idx[a], idx[b]))
+    return melhor_pergunta(
+        np.asarray(Xm) / 10.0, ev["pool"], tuple(sorted(excl)), s.ex_objetivo,
+        tuple(bool(x) for x in s.mais_um), int(capacidade_atual()),
+        bool(s.preencher), fechos_de())
+
+
 def sugerir_par():
     agg = agregar_notas()
     if agg is None:
@@ -712,17 +809,39 @@ def sugerir_par():
     if ev["n_viavel"] == 0:
         s.msg_ex = "Os exemplos atuais são inconsistentes; remova algum antes de pedir sugestão."
         return
-    idx = {p: i for i, p in enumerate(s.pessoas)}
-    excl = {(idx[a], idx[b]) for a, b in s.exemplos}
-    indet, par = analise_pares(agg[1] / 10.0, ev["pool"], excl)
-    if par is None:
-        s.msg_ex = "Nenhum par informativo restante: os pesos já estão bem definidos."
+    r = calcular_proxima(agg[1], ev)
+    if r["par"] is None:
+        s.msg_ex = "Nenhum par informativo restante."
         return
-    i, j, f = par
+    i, j, f = r["par"]
     s[f"ex_a_{s.pes_ver}"] = s.pessoas[i]
     s[f"ex_b_{s.pes_ver}"] = s.pessoas[j]
     s.msg_ex = (f"Sugestão: {s.pessoas[i]} × {s.pessoas[j]} — {f*100:.0f}% dos pesos "
                 f"viáveis preferem {s.pessoas[i]}. Diga quem é melhor e registre.")
+
+
+def responder_ex(melhor, pior):
+    par = [s.pessoas[melhor], s.pessoas[pior]]
+    if par not in s.exemplos:
+        s.exemplos.append(par)
+    salvar_sessao()
+
+
+def pular_ex(i, j):
+    s.ex_pulados.append([s.pessoas[i], s.pessoas[j]])
+    salvar_sessao()
+
+
+def reduzir_exemplos():
+    agg = agregar_notas()
+    if agg is None or len(s.exemplos) < 2:
+        return
+    red = exemplos_redundantes(np.asarray(agg[1]) / 10.0, pares_de_exemplos(), float(s.tol_ex))
+    antes = len(s.exemplos)
+    s.exemplos = [e for e, r in zip(s.exemplos, red) if not r]
+    s.msg_ex = (f"Conjunto mínimo: {len(s.exemplos)} comparação(ões) definem os mesmos "
+                f"pesos ({antes - len(s.exemplos)} redundante(s) removida(s)).")
+    salvar_sessao()
 
 
 def faltantes():
@@ -1232,29 +1351,23 @@ def ui_exemplos(Xm):
                 "aprendidos a partir das notas.")
         return
     st.caption(
-        "Escolha duas pessoas e diga qual é **melhor** (mais importante na festa). "
-        "Cada resposta restringe os pesos possíveis dos critérios; o app calcula a "
-        "região viável e aplica os pesos a todas as pessoas."
+        "Você diz quem é **melhor** entre duas pessoas; cada resposta restringe os "
+        "pesos possíveis dos critérios. O assistente escolhe as perguntas para chegar "
+        "ao resultado com o **menor número de comparações**."
     )
     if msg:
         st.info(msg)
-    c1, c2 = st.columns(2)
-    c1.selectbox("Pessoa melhor", s.pessoas, key=f"ex_a_{ver}")
-    c2.selectbox("Pessoa pior", s.pessoas, index=min(1, len(s.pessoas) - 1), key=f"ex_b_{ver}")
-    b1, b2 = st.columns(2)
-    b1.button("✅ Registrar: melhor > pior", on_click=registrar_exemplo,
-              key=f"exreg_{ver}", type="primary", width="stretch")
-    b2.button("💡 Sugerir par informativo", on_click=sugerir_par,
-              key=f"exsug_{ver}", width="stretch")
-    tem_dir = any(h[2] != 0 for h in s.historico)
-    st.button("📥 Importar julgamentos do método direto", on_click=importar_exemplos,
-              disabled=not tem_dir, key=f"eximp_{ver}", width="stretch")
 
-    for i, (a, b) in enumerate(s.exemplos):
-        r1, r2 = st.columns([8, 1])
-        r1.write(f"{i + 1}. **{a}** > **{b}**")
-        r2.button("✕", key=f"exrm_{i}_{ver}", on_click=remover_exemplo, args=(i,))
-
+    opts = ["decisao", "pesos"]
+    nomes = {"decisao": "Decisão determinada (quem convidar)",
+             "pesos": "Pesos precisos"}
+    obj = st.radio("Parar quando…", opts, index=opts.index(s.ex_objetivo),
+                   format_func=nomes.get, key=f"exobj_{s.pesos_ver}", horizontal=True)
+    _set("ex_objetivo", obj)
+    if obj == "pesos":
+        tw = st.slider("Largura máxima da faixa de cada peso", 0.02, 0.5,
+                       float(s.tol_w), step=0.01, key=f"tolw_{s.pesos_ver}")
+        _set("tol_w", float(tw))
     tol = st.slider("Tolerância a inconsistência (0 = estrito)", 0.0, 0.2,
                     float(s.tol_ex), step=0.01, key=f"tolex_{s.pesos_ver}")
     _set("tol_ex", float(tol))
@@ -1264,17 +1377,68 @@ def ui_exemplos(Xm):
         st.error("Nenhum vetor de pesos satisfaz todos os exemplos (um modelo de "
                  "soma ponderada não consegue reproduzi-los). Remova o último "
                  "exemplo ou aumente a tolerância.")
-        return
-    excl = {(pessoa_idx, pior_idx) for pessoa_idx, pior_idx in pares_de_exemplos()}
-    indet, _ = analise_pares(np.asarray(Xm) / 10.0, ev["pool"], excl)
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Exemplos", len(s.exemplos))
-    m2.metric("Espaço de pesos viável", f"{ev['frac'] * 100:.1f}%")
-    m3.metric("Pares indeterminados", indet)
-    if ev["n_viavel"] < 30:
-        st.warning("Região viável muito estreita (poucas amostras): as faixas abaixo são aproximadas.")
-    st.caption("Pares indeterminados = pares de pessoas cuja ordem ainda depende de quais pesos "
-               "viáveis forem os verdadeiros. Quando chega perto de 0, os pesos estão definidos.")
+    else:
+        r = calcular_proxima(Xm, ev)
+        largura = float(np.max(ev["wmax"] - ev["wmin"]))
+        definido = (largura <= s.tol_w) if obj == "pesos" else (r["pureza"] >= 0.99)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Comparações", len(s.exemplos))
+        m2.metric("Espaço viável", f"{ev['frac'] * 100:.1f}%")
+        m3.metric("Largura máx. peso", f"{largura:.2f}")
+        m4.metric("Decisão estável", f"{r['pureza'] * 100:.0f}%")
+        st.caption(
+            "Decisão estável = % dos pesos viáveis que levam ao mesmo conjunto de "
+            "convidados (modelo de soma ponderada das notas centrais, com capacidade, "
+            "+1 e regras atuais; o ranking final PROMETHEE pode diferir um pouco)."
+        )
+        if ev["n_viavel"] < 30:
+            st.warning("Região viável muito estreita (poucas amostras): valores aproximados.")
+        if r["modal"]:
+            st.caption("Conjunto mais provável: "
+                       + ", ".join(s.pessoas[i] for i in r["modal"]))
+
+        if definido:
+            st.success(f"✅ Definido com {len(s.exemplos)} comparação(ões). "
+                       "Não é preciso responder mais nada.")
+        elif r["par"] is None:
+            st.info("Nenhum par informativo restante: as pessoas que faltam separar "
+                    "têm notas muito parecidas.")
+        else:
+            i, j, f = r["par"]
+            st.markdown(f"**Próxima pergunta — quem é melhor para a festa?**  "
+                        f"_(hoje {f * 100:.0f}% dos pesos viáveis preferem {s.pessoas[i]})_")
+            c1, c2 = st.columns(2)
+            c1.button(f"👈 {s.pessoas[i]}", key=f"exa_{ver}", on_click=responder_ex,
+                      args=(i, j), type="primary", width="stretch")
+            c2.button(f"{s.pessoas[j]} 👉", key=f"exb_{ver}", on_click=responder_ex,
+                      args=(j, i), type="primary", width="stretch")
+            st.button("Não sei / pular este par", key=f"exs_{ver}", on_click=pular_ex,
+                      args=(i, j), width="stretch")
+
+    with st.expander("Escolher o par manualmente / importar"):
+        c1, c2 = st.columns(2)
+        c1.selectbox("Pessoa melhor", s.pessoas, key=f"ex_a_{ver}")
+        c2.selectbox("Pessoa pior", s.pessoas, index=min(1, len(s.pessoas) - 1),
+                     key=f"ex_b_{ver}")
+        b1, b2 = st.columns(2)
+        b1.button("✅ Registrar: melhor > pior", on_click=registrar_exemplo,
+                  key=f"exreg_{ver}", width="stretch")
+        b2.button("💡 Sugerir par", on_click=sugerir_par, key=f"exsug_{ver}", width="stretch")
+        tem_dir = any(h[2] != 0 for h in s.historico)
+        st.button("📥 Importar julgamentos do método direto", on_click=importar_exemplos,
+                  disabled=not tem_dir, key=f"eximp_{ver}", width="stretch")
+
+    if s.exemplos:
+        red = (exemplos_redundantes(np.asarray(Xm) / 10.0, pares_de_exemplos(), float(s.tol_ex))
+               if ev["n_viavel"] > 0 and len(s.exemplos) >= 2 else (False,) * len(s.exemplos))
+        for i, (a, b) in enumerate(s.exemplos):
+            r1, r2 = st.columns([8, 1])
+            marca = "  _(redundante)_" if red[i] else ""
+            r1.write(f"{i + 1}. **{a}** > **{b}**{marca}")
+            r2.button("✕", key=f"exrm_{i}_{ver}", on_click=remover_exemplo, args=(i,))
+        if any(red):
+            st.button(f"✂️ Manter só o conjunto mínimo (remover {sum(red)} redundante(s))",
+                      on_click=reduzir_exemplos, key=f"exmin_{ver}", width="stretch")
 
 
 def ui_config_siprem():
