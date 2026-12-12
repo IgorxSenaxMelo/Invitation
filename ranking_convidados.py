@@ -285,6 +285,25 @@ def espaco_viavel(Xn, pares, tol, n_amostras=200000):
             "wmin": V.min(0), "wmean": V.mean(0), "wmax": V.max(0)}
 
 
+def fluxos_unicriterio(Xm, q, p):
+    """Fluxo líquido PROMETHEE de cada pessoa em cada critério isolado (n, k).
+    O fluxo líquido global é EXATAMENTE a soma ponderada desses fluxos:
+        φ_i = Σ_c w_c · φ_i^c,
+    então as comparações do usuário viram restrições lineares nos pesos
+    sem trocar de modelo (o ranking final é o mesmo PROMETHEE)."""
+    Xm = np.asarray(Xm, float)
+    n = Xm.shape[0]
+    D = Xm[:, None, :] - Xm[None, :, :]
+    P = pref(D, q, p) - pref(-D, q, p)           # P_c(i,j) - P_c(j,i)
+    for c in range(Xm.shape[1]):
+        np.fill_diagonal(P[:, :, c], 0)
+    return P.sum(axis=1) / max(n - 1, 1)
+
+
+def valor_exemplos(Xm):
+    return fluxos_unicriterio(Xm, float(s.q), float(s.p))
+
+
 def pares_de_exemplos():
     idx = {p: i for i, p in enumerate(s.pessoas)}
     return tuple((idx[a], idx[b]) for a, b in s.exemplos if a in idx and b in idx)
@@ -293,7 +312,7 @@ def pares_de_exemplos():
 def pesos_por_exemplos(Xm):
     if Xm is None:
         return None
-    return espaco_viavel(np.asarray(Xm) / 10.0, pares_de_exemplos(), float(s.tol_ex))
+    return espaco_viavel(valor_exemplos(Xm), pares_de_exemplos(), float(s.tol_ex))
 
 
 def analise_pares(Xn, pool, excluir):
@@ -495,7 +514,10 @@ def calcular_siprem():
         if ev is not None and ev["n_viavel"] > 0:
             Wpool = ev["pool"]
     phi = promethee_fuzzy(Xl, Xm, Xu, Wl, Wm, Wu, s.q, s.p)
-    score = phi.mean(axis=1)                      # centroide (l+m+u)/3
+    # centroide (l+m+u)/3; no modo "exemplos" usa o fluxo central (m), que é o
+    # fluxo calculado com os pesos médios da região viável e, por isso,
+    # respeita todas as comparações do usuário
+    score = phi[:, 1].copy() if s.peso_modo == "exemplos" else phi.mean(axis=1)
     order = [int(i) for i in np.argsort(-score, kind="stable")]
     return {
         "X": (Xl, Xm, Xu), "W": (Wl, Wm, Wu), "Wpool": Wpool, "phi": phi,
@@ -796,7 +818,7 @@ def calcular_proxima(Xm, ev):
         if a in idx and b in idx:
             excl.add((idx[a], idx[b]))
     return melhor_pergunta(
-        np.asarray(Xm) / 10.0, ev["pool"], tuple(sorted(excl)), s.ex_objetivo,
+        valor_exemplos(Xm), ev["pool"], tuple(sorted(excl)), s.ex_objetivo,
         tuple(bool(x) for x in s.mais_um), int(capacidade_atual()),
         bool(s.preencher), fechos_de())
 
@@ -820,6 +842,34 @@ def sugerir_par():
                 f"viáveis preferem {s.pessoas[i]}. Diga quem é melhor e registre.")
 
 
+def calibrar_limiares():
+    """Procura (q, p) mais próximos dos atuais que tornam os exemplos compatíveis."""
+    agg = agregar_notas()
+    if agg is None:
+        return
+    pares = pares_de_exemplos()
+    res = []
+    for q in (0.0, 0.25, 0.5, 1.0):
+        for p in (0.75, 1.0, 1.5, 2.0, 3.0, 4.0):
+            if p <= q:
+                continue
+            ev = espaco_viavel(fluxos_unicriterio(agg[1], q, p), pares, float(s.tol_ex))
+            if ev["frac"] > 0:
+                res.append((ev["frac"], q, p))
+    if not res:
+        s.msg_ex = ("Nenhum (q, p) testado torna os exemplos compatíveis: aumente a "
+                    "tolerância ou remova algum exemplo.")
+        return
+    melhor = max(r[0] for r in res)
+    viaveis = [r for r in res if r[0] >= 0.5 * melhor]
+    frac, q, p = min(viaveis, key=lambda r: abs(r[1] - s.q) + abs(r[2] - s.p))
+    s.q, s.p = float(q), float(p)
+    s.pesos_ver += 1                      # recria os sliders de q e p
+    s.msg_ex = (f"Limiares ajustados para q = {q:g} e p = {p:g} "
+                f"({frac * 100:.1f}% do espaço de pesos fica viável).")
+    salvar_sessao()
+
+
 def responder_ex(melhor, pior):
     par = [s.pessoas[melhor], s.pessoas[pior]]
     if par not in s.exemplos:
@@ -836,7 +886,7 @@ def reduzir_exemplos():
     agg = agregar_notas()
     if agg is None or len(s.exemplos) < 2:
         return
-    red = exemplos_redundantes(np.asarray(agg[1]) / 10.0, pares_de_exemplos(), float(s.tol_ex))
+    red = exemplos_redundantes(valor_exemplos(agg[1]), pares_de_exemplos(), float(s.tol_ex))
     antes = len(s.exemplos)
     s.exemplos = [e for e, r in zip(s.exemplos, red) if not r]
     s.msg_ex = (f"Conjunto mínimo: {len(s.exemplos)} comparação(ões) definem os mesmos "
@@ -1353,7 +1403,9 @@ def ui_exemplos(Xm):
     st.caption(
         "Você diz quem é **melhor** entre duas pessoas; cada resposta restringe os "
         "pesos possíveis dos critérios. O assistente escolhe as perguntas para chegar "
-        "ao resultado com o **menor número de comparações**."
+        "ao resultado com o **menor número de comparações**. A comparação usa o fluxo "
+        "PROMETHEE de cada critério (com os limiares q e p), então o ranking final "
+        "é coerente com as suas respostas. Mudar q ou p muda a região viável."
     )
     if msg:
         st.info(msg)
@@ -1376,7 +1428,9 @@ def ui_exemplos(Xm):
     if ev["n_viavel"] == 0:
         st.error("Nenhum vetor de pesos satisfaz todos os exemplos (um modelo de "
                  "soma ponderada não consegue reproduzi-los). Remova o último "
-                 "exemplo ou aumente a tolerância.")
+                 "exemplo, aumente a tolerância ou ajuste os limiares q e p.")
+        st.button("🔧 Ajustar limiares q e p automaticamente", on_click=calibrar_limiares,
+                  key=f"excal_{ver}", width="stretch")
     else:
         r = calcular_proxima(Xm, ev)
         largura = float(np.max(ev["wmax"] - ev["wmin"]))
@@ -1429,7 +1483,7 @@ def ui_exemplos(Xm):
                   disabled=not tem_dir, key=f"eximp_{ver}", width="stretch")
 
     if s.exemplos:
-        red = (exemplos_redundantes(np.asarray(Xm) / 10.0, pares_de_exemplos(), float(s.tol_ex))
+        red = (exemplos_redundantes(valor_exemplos(Xm), pares_de_exemplos(), float(s.tol_ex))
                if ev["n_viavel"] > 0 and len(s.exemplos) >= 2 else (False,) * len(s.exemplos))
         for i, (a, b) in enumerate(s.exemplos):
             r1, r2 = st.columns([8, 1])
@@ -1554,17 +1608,30 @@ def tela_siprem():
     Wl, Wm, Wu = r["W"]
     order, phi, score = r["ranking"], r["phi"], r["score"]
     st.subheader("✅ Ranking final (SIPREM)")
-    st.caption("Fluxo líquido fuzzy → centroide. “Fluxo mín/máx” mostram a incerteza.")
+    st.caption("Fluxo líquido fuzzy → centroide. “Fluxo mín/máx” mostram a incerteza."
+               if s.peso_modo != "exemplos" else
+               "Ranking pelo fluxo líquido central (pesos médios da região viável); "
+               "“Fluxo mín/máx” mostram a incerteza.")
     if s.peso_modo == "exemplos":
         ev = pesos_por_exemplos(Xm)
         if ev["n_viavel"] == 0:
-            st.warning("Os exemplos de pesos são inconsistentes; usando pesos iguais. "
-                       "Ajuste em “Pesos dos critérios”.")
+            st.warning("Os exemplos de pesos são inconsistentes com o modelo (limiares q e p "
+                       "atuais): usando pesos iguais. Em “Pesos dos critérios” use "
+                       "“🔧 Ajustar limiares”, remova um exemplo ou aumente a tolerância.")
         else:
             st.caption(f"Pesos aprendidos de {len(s.exemplos)} comparação(ões): "
                        + " · ".join(f"{NOMES[c]} {ev['wmean'][k]:.2f} "
                                     f"[{ev['wmin'][k]:.2f}–{ev['wmax'][k]:.2f}]"
                                     for k, c in enumerate(IDS)))
+            pos = dict(zip(r["ranking"], r["ranks"]))
+            idx = {p_: i for i, p_ in enumerate(s.pessoas)}
+            viol = [(a_, b_) for a_, b_ in s.exemplos
+                    if a_ in idx and b_ in idx and pos[idx[a_]] > pos[idx[b_]]]
+            if viol:
+                st.warning(f"O ranking contradiz {len(viol)} de {len(s.exemplos)} comparações "
+                           "suas (tolerância > 0): " + "; ".join(f"{x} > {y}" for x, y in viol))
+            elif s.exemplos:
+                st.caption(f"✅ O ranking respeita as {len(s.exemplos)} comparações registradas.")
 
     extra = {
         "Fluxo líquido": [round(float(score[i]), 3) for i in order],
