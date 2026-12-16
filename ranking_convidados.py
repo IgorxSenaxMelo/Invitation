@@ -408,14 +408,15 @@ def exemplos_redundantes(Xn, pares, tol, n_amostras=200000):
     return tuple(red)
 
 
-def pesos_fuzzy(Xm=None):
-    if s.peso_modo == "exemplos":
+def pesos_fuzzy(Xm=None, modo=None):
+    modo = modo or s.peso_modo
+    if modo == "exemplos":
         ev = pesos_por_exemplos(Xm)
         if ev is not None and ev["n_viavel"] > 0:
             return ev["wmin"], ev["wmean"], ev["wmax"]
         w = np.ones(len(IDS)) / len(IDS)  # sem notas completas / inviável
         return w.copy(), w, w.copy()
-    if s.peso_modo == "fahp":
+    if modo == "fahp":
         k = IDS.index(s.fahp_chave)
         comps = [1 if i == k else int(s.fahp_comp.get(IDS[i], 1)) for i in range(len(IDS))]
         return fahp_express(k, comps)
@@ -504,12 +505,13 @@ def confianca(prob):
     return "🟡 Zona cinza"
 
 
-def calcular_siprem():
+def calcular_siprem(modo=None):
     """Pipeline completo. Retorna dict com ranking, ranks, fuzzy etc."""
+    modo = modo or s.peso_modo
     Xl, Xm, Xu = agregar_notas()
-    Wl, Wm, Wu = pesos_fuzzy(Xm)
+    Wl, Wm, Wu = pesos_fuzzy(Xm, modo)
     Wpool = None
-    if s.peso_modo == "exemplos":
+    if modo == "exemplos":
         ev = pesos_por_exemplos(Xm)
         if ev is not None and ev["n_viavel"] > 0:
             Wpool = ev["pool"]
@@ -517,7 +519,7 @@ def calcular_siprem():
     # centroide (l+m+u)/3; no modo "exemplos" usa o fluxo central (m), que é o
     # fluxo calculado com os pesos médios da região viável e, por isso,
     # respeita todas as comparações do usuário
-    score = phi[:, 1].copy() if s.peso_modo == "exemplos" else phi.mean(axis=1)
+    score = phi[:, 1].copy() if modo == "exemplos" else phi.mean(axis=1)
     order = [int(i) for i in np.argsort(-score, kind="stable")]
     return {
         "X": (Xl, Xm, Xu), "W": (Wl, Wm, Wu), "Wpool": Wpool, "phi": phi,
@@ -580,7 +582,7 @@ def carregar_dict(d):
     s.vagas, s.preencher = int(s.vagas or 0), bool(s.preencher)
     s.q, s.p, s.rho = float(s.q), float(s.p), float(s.rho)
     s.mc_n, s.mc_on = int(s.mc_n), bool(s.mc_on)
-    if s.modo not in ("direto", "siprem"):
+    if s.modo not in ("direto", "siprem", "completo"):
         s.modo = "direto"
     if s.peso_modo not in ("manual", "fahp", "exemplos"):
         s.peso_modo = "manual"
@@ -1648,6 +1650,239 @@ def tela_siprem():
     render_resultado(order, r["ranks"], extra, mc_fn, False)
 
 
+# ---------------------------------------------------------------- COMPLETO
+ROT_METODO = {
+    "direto": "Direto (par a par)",
+    "sip_manual": "SIPREM · pesos manuais",
+    "sip_fahp": "SIPREM · FAHP-Express",
+    "sip_ex": "SIPREM · pesos por exemplos",
+    "soma": "Soma ponderada simples",
+}
+
+
+@st.cache_data(show_spinner=False)
+def mc_completo(Xl, Xm, Xu, metodos, q, p, n_iter, dir_ranks):
+    """Monte Carlo sobre os ranks de cada método.
+    A cada rodada: sorteia as notas (triangulares) e, para cada método, os
+    pesos da sua própria incerteza; calcula o ranking de cada método; o
+    consenso é a média dos ranks dos métodos. O método direto é fixo.
+    metodos: tuple de (chave, Wl, Wm, Wu, pool|None). Retorna as ordens de
+    consenso por rodada e as posições (n_iter, n)."""
+    rng = np.random.default_rng(2026)
+    n = len(Xm)
+    ordens = np.zeros((n_iter, n), int)
+    pos = np.zeros((n_iter, n))
+    rm = {k: np.zeros(n) for k, *_ in metodos}
+    if dir_ranks is not None:
+        rm["direto"] = np.zeros(n)
+    for t in range(n_iter):
+        X = amostrar_tri(rng, Xl, Xm, Xu)
+        ranks = []
+        for chave, Wl, Wm, Wu, pool in metodos:
+            if pool is not None:
+                w = pool[rng.integers(len(pool))]
+            else:
+                w = amostrar_tri(rng, Wl, Wm, Wu)
+                w = w / w.sum() if w.sum() > 0 else np.ones_like(w) / len(w)
+            if chave == "soma":
+                score = (X / 10.0) @ w
+            else:
+                pi = (pref(X[:, None, :] - X[None, :, :], q, p) * w).sum(-1)
+                np.fill_diagonal(pi, 0)
+                score = (pi.sum(1) - pi.sum(0)) / max(n - 1, 1)
+            o = np.argsort(-score, kind="stable")
+            r = np.empty(n)
+            r[o] = np.arange(1, n + 1)
+            rm[chave] += r
+            ranks.append(r)
+        if dir_ranks is not None:
+            ranks.append(np.asarray(dir_ranks, float))
+            rm["direto"] += ranks[-1]
+        media = np.mean(ranks, axis=0) + rng.random(n) * 1e-6   # desempate aleatório
+        oc = np.argsort(media, kind="stable")
+        ordens[t] = oc
+        pos[t, oc] = np.arange(1, n + 1)
+    return {"ordens": ordens, "pos": pos, "rank_medio": {k: v / n_iter for k, v in rm.items()}}
+
+
+def metodos_disponiveis(Xm):
+    """Retorna (lista de chaves SIPREM disponíveis, motivos de exclusão)."""
+    disp, motivos = ["sip_manual", "soma"], {}
+    if any(int(v) != 1 for v in s.fahp_comp.values()):
+        disp.append("sip_fahp")
+    else:
+        motivos["sip_fahp"] = "nenhuma comparação FAHP-Express definida (peso igual para todos)"
+    if s.exemplos:
+        ev = pesos_por_exemplos(Xm)
+        if ev["n_viavel"] > 0:
+            disp.append("sip_ex")
+        else:
+            motivos["sip_ex"] = "exemplos inconsistentes com os limiares atuais"
+    else:
+        motivos["sip_ex"] = "nenhuma comparação por exemplos registrada"
+    return disp, motivos
+
+
+def tela_completa():
+    st.subheader("2) Análise completa: todos os métodos + Monte Carlo")
+    st.caption(
+        "Roda os métodos que tiverem dados e compara os rankings. No final, um Monte "
+        "Carlo sorteia notas e pesos (cada método com a sua incerteza), refaz o ranking "
+        "de cada método e combina por média dos ranks, mostrando a distribuição da "
+        "posição de cada pessoa."
+    )
+    with st.expander("📝 Notas e parâmetros (δ, q, p, pesos, avaliadores)",
+                     expanded=bool(faltantes())):
+        st.caption("Aqui você edita as notas e os pesos de cada método. Em "
+                   "“Origem dos pesos” escolha qual conjunto quer editar "
+                   "(manual, FAHP-Express ou exemplos): todos entram na análise.")
+        abas = st.tabs(list(s.avaliadores))
+        for aba, a in zip(abas, s.avaliadores):
+            with aba:
+                editor_notas(a)
+        falta = faltantes()
+        if falta:
+            st.button("Preencher vazios com 5", on_click=preencher_vazios, key="pv_comp")
+        ui_config_siprem()
+
+    if faltantes():
+        st.info(f"Faltam {faltantes()} nota(s). Preencha todas para rodar a análise.")
+        return
+
+    pessoas, n = s.pessoas, len(s.pessoas)
+    Xl, Xm, Xu = agregar_notas()
+    disp, motivos = metodos_disponiveis(Xm)
+
+    # --- rankings determinísticos por método
+    res = {}
+    for m in disp:
+        if m == "soma":
+            w = np.array([s.pesos[c] for c in IDS], float)
+            w = np.ones(len(IDS)) / len(IDS) if w.sum() == 0 else w / w.sum()
+            score = (np.asarray(Xm) / 10.0) @ w
+            order = [int(i) for i in np.argsort(-score, kind="stable")]
+            res[m] = {"ranking": order, "ranks": ranks_de_scores(order, score)}
+        else:
+            r = calcular_siprem(m)
+            res[m] = {"ranking": r["ranking"], "ranks": r["ranks"], "r": r}
+    dir_ranks = None
+    st_dir, dado, rel = proximo_passo(n, s.ordem, s.historico)
+    if st_dir == "fim" and s.historico:
+        rk = calcular_ranks(dado, rel)
+        dir_ranks = np.zeros(n)
+        for pos_, alt in enumerate(dado):
+            dir_ranks[alt] = rk[pos_]
+        res["direto"] = {"ranking": list(dado), "ranks": rk}
+    elif s.historico:
+        motivos["direto"] = "faltam respostas no método direto (termine as perguntas)"
+    else:
+        motivos["direto"] = "nenhuma comparação par a par feita"
+
+    ordem_chaves = [k for k in ROT_METODO if k in res]
+    sel = st.multiselect(
+        "Métodos incluídos no consenso", ordem_chaves, default=ordem_chaves,
+        format_func=ROT_METODO.get, key=f"selm_{'-'.join(ordem_chaves)}_{s.pes_ver}")
+    for k, v in motivos.items():
+        if k not in ordem_chaves:
+            st.caption(f"⚪ {ROT_METODO[k]}: não incluído — {v}.")
+    if not sel:
+        st.warning("Escolha ao menos um método.")
+        return
+
+    # --- tabela determinística de ranks por método
+    por_pessoa = {k: np.zeros(n) for k in sel}
+    for k in sel:
+        for alt, rk in zip(res[k]["ranking"], res[k]["ranks"]):
+            por_pessoa[k][alt] = rk
+    M = np.vstack([por_pessoa[k] for k in sel])            # (métodos, n)
+    media = M.mean(axis=0)
+    order_c = [int(i) for i in np.argsort(media, kind="stable")]
+    ranks_c = ranks_de_scores(order_c, -media)
+
+    st.subheader("✅ Consenso entre os métodos")
+    if len(sel) >= 2:
+        corr = pd.DataFrame(M.T, columns=[ROT_METODO[k] for k in sel]).corr(method="spearman")
+        with st.expander("🔗 Concordância entre métodos (correlação de Spearman)"):
+            st.dataframe(corr.round(2), width="stretch")
+            st.caption("1 = mesma ordem · 0 = sem relação · negativo = ordens opostas.")
+    else:
+        st.caption("Só um método selecionado: não há comparação entre métodos.")
+
+    # --- Monte Carlo
+    metodos_mc = []
+    for k in sel:
+        if k == "direto":
+            continue
+        if k == "soma":
+            Wl, Wm, Wu = pesos_fuzzy(Xm, "manual")
+            metodos_mc.append((k, Wl, Wm, Wu, None))
+        else:
+            r = res[k]["r"]
+            Wl, Wm, Wu = r["W"]
+            metodos_mc.append((k, Wl, Wm, Wu, r["Wpool"]))
+    if not metodos_mc:
+        st.info("Inclua ao menos um método baseado em notas para o Monte Carlo.")
+        return
+    dr = dir_ranks if "direto" in sel else None
+    mc = mc_completo(Xl, Xm, Xu, tuple(metodos_mc), float(s.q), float(s.p),
+                     int(s.mc_n), None if dr is None else tuple(dr))
+    pos = mc["pos"]
+    p5 = np.percentile(pos, 5, axis=0).round().astype(int)
+    p95 = np.percentile(pos, 95, axis=0).round().astype(int)
+    fechos = fechos_de()
+    mais = [bool(x) for x in s.mais_um]
+
+    def mc_fn(cap, pre):
+        conv = np.zeros(n)
+        for o in mc["ordens"]:
+            status, _, _ = calcular_corte(o, mais, int(cap), bool(pre), fechos)
+            for alt, st_ in zip(o, status):
+                if st_ in ("conv", "arrasto"):
+                    conv[alt] += 1
+        return {"prob": conv / len(mc["ordens"]), "p5": p5, "p95": p95}
+
+    extra = {"Rank médio (centr.)": [round(float(media[i]), 2) for i in order_c],
+             "Rank médio (MC)": [round(float(pos[:, i].mean()), 2) for i in order_c],
+             "Divergência (máx−mín)": [int(M[:, i].max() - M[:, i].min()) for i in order_c]}
+    for k in sel:
+        extra[ROT_METODO[k]] = [int(por_pessoa[k][i]) for i in order_c]
+
+    st.caption(f"Ranking pelo rank médio dos {len(sel)} método(s) com notas/pesos centrais; "
+               f"o Monte Carlo ({int(s.mc_n)} rodadas) dá a incerteza (posição 5–95% e "
+               "P(convidar)).")
+    render_resultado(order_c, ranks_c, extra, mc_fn, False)
+
+    # --- distribuição de posições
+    st.markdown("#### 📊 Distribuição da posição de cada pessoa (Monte Carlo)")
+    import altair as alt_
+    linhas = []
+    for i in order_c:
+        cont = np.bincount(pos[:, i].astype(int), minlength=n + 1)[1:] / len(pos)
+        for k_ in range(n):
+            linhas.append({"Pessoa": pessoas[i], "Posição": k_ + 1, "Prob": float(cont[k_])})
+    dfh = pd.DataFrame(linhas)
+    chart = alt_.Chart(dfh).mark_rect().encode(
+        x=alt_.X("Posição:O", title="Posição no consenso"),
+        y=alt_.Y("Pessoa:N", sort=[pessoas[i] for i in order_c], title=None),
+        color=alt_.Color("Prob:Q", title="Prob.", scale=alt_.Scale(scheme="blues")),
+        tooltip=["Pessoa", "Posição", alt_.Tooltip("Prob:Q", format=".0%")],
+    ).properties(height=max(120, 22 * n))
+    st.altair_chart(chart, use_container_width=True)
+
+    # --- divergências entre métodos
+    if len(sel) >= 2:
+        dv = sorted(range(n), key=lambda i: -(M[:, i].max() - M[:, i].min()))[:5]
+        st.markdown("#### ⚠️ Onde os métodos mais divergem")
+        for i in dv:
+            d = int(M[:, i].max() - M[:, i].min())
+            if d == 0:
+                continue
+            melhor = ROT_METODO[sel[int(M[:, i].argmin())]]
+            pior = ROT_METODO[sel[int(M[:, i].argmax())]]
+            st.write(f"• **{pessoas[i]}**: {int(M[:, i].min())}º em *{melhor}* "
+                     f"× {int(M[:, i].max())}º em *{pior}* (diferença de {d} posições).")
+
+
 # ---------------------------------------------------------------- MAIN
 st.set_page_config(page_title="Ranking de Convidados", page_icon="🎉", layout="centered")
 
@@ -1716,8 +1951,9 @@ with st.sidebar:
         st.rerun()
 
 # ---------- Método ----------
-_opts = ["direto", "siprem"]
-_nomes = {"direto": "🆚 Direto (par a par)", "siprem": "📊 SIPREM (notas + fuzzy)"}
+_opts = ["direto", "siprem", "completo"]
+_nomes = {"direto": "🆚 Direto (par a par)", "siprem": "📊 SIPREM (notas + fuzzy)",
+          "completo": "📋 Análise completa (todos + Monte Carlo)"}
 _m = st.radio("Método", _opts, index=_opts.index(s.modo), format_func=_nomes.get,
               horizontal=True, key=f"modo_{s.pesos_ver}")
 _set("modo", _m)
@@ -1742,8 +1978,10 @@ if not s.iniciado:
 # ---------- Etapa 2/3 ----------
 if s.modo == "direto":
     tela_direta()
-else:
+elif s.modo == "siprem":
     tela_siprem()
+else:
+    tela_completa()
 
 ui_pessoas()
 ui_regras()
